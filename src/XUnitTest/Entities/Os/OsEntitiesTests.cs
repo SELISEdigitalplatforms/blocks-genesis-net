@@ -25,7 +25,9 @@ public class OsEntitiesTests
         // [BsonIgnoreIfNull], so the default and all-null bytes are unchanged.
         // All three hashes changed on purpose 2026-11-03 (owner decision: blocks-genesis-net#194, approved): IsOrganizationDefault,
         // a plain bool written as false by default, so default and all-null bytes change too.
-        ["Blocks.Genesis.Entities.Os.MailServerConfiguration"] = "8E64D4A5CD04F3D1F80499533356DF88 AA46CB999C392B73843D7589B694D5A4 5EC2ACF974C30EA2BF3573F01B1B2C23",
+        // Filled-sample hash changed on purpose 2026-12-01 (owner decision: blocks-genesis-net#225, approved): IsProjectFallback
+        // ([BsonIgnoreIfDefault]) and DefaultForOrganizationIds ([BsonIgnoreIfNull]), so the default and all-null bytes are unchanged.
+        ["Blocks.Genesis.Entities.Os.MailServerConfiguration"] = "5B4D0707D0A4D134D993FFE154775B9D AA46CB999C392B73843D7589B694D5A4 5EC2ACF974C30EA2BF3573F01B1B2C23",
         ["Blocks.Genesis.Entities.Os.MigrationTracker"] = "6815B920AE0725C6F18708A3696C81B5 E3E9F6A6EACFA76A9B05982CFC743CAF 9E531C68F38C4AA4121FE61F41914A50",
         // Filled-sample hash changed on purpose 2026-10-21 (owner decision): optional built-in fields (IsBuiltIn, IsDisabled,
         // Description, Importance, Kind, SourceService, ConsumerAppRecommendation, ConsumerAppNote), all left out while default,
