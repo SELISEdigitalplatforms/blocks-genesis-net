@@ -64,6 +64,23 @@ public class MailServerConfiguration : BaseEntity
     /// organization (enforced by blocks-os). Documents saved before this field existed read as false.
     /// </summary>
     public bool IsOrganizationDefault { get; set; }
+
+    /// <summary>
+    /// True for the one Default-organization configuration a project picked as its project default: it sends
+    /// mail when neither the template nor the sending organization names one, before the platform record
+    /// (<see cref="IsDefault"/>). At most one per project (enforced by blocks-os-net-react). Stored only when
+    /// true, so documents without it read as false.
+    /// </summary>
+    [BsonIgnoreIfDefault]
+    public bool IsProjectFallback { get; set; }
+
+    /// <summary>
+    /// The organization ids that use this Default-organization configuration as their organization default
+    /// (enforced by blocks-os-net-react). Stored whenever not null, in the given order, with no de-duplication
+    /// or sorting; an empty list is stored as an empty array. Documents without it read as null.
+    /// </summary>
+    [BsonIgnoreIfNull]
+    public List<string>? DefaultForOrganizationIds { get; set; }
 }
 
 /// <summary>
