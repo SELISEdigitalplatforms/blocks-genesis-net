@@ -117,6 +117,8 @@ public static class ApplicationConfigurations
         services.AddSingleton(typeof(IBlocksSecret), _blocksSecret);
         services.AddSingleton<ICacheClient, RedisClient>();
         services.AddSingleton<ITenants, Tenants>();
+        // For code that writes a new tenant record or reads DbConnectionString straight from the root DB.
+        services.AddSingleton<ITenantDbConnectionProtector>(_ => TenantDbConnectionProtector.FromBlocksSecret(_blocksSecret));
         services.AddSingleton<IDbContextProvider, MongoDbContextProvider>();
         services.AddKeyValueStore();
 

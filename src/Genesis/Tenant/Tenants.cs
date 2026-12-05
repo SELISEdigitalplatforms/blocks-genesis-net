@@ -37,6 +37,7 @@ public sealed class Tenants : ITenants, IDisposable
     private bool _disposed = false;
     private readonly TimeProvider _timeProvider;
     private readonly TimeSpan _cacheLifetime;
+    private readonly ITenantDbConnectionProtector _connectionProtector;
 
     // Change events keep the cache current; the lifetime on every entry is the backstop
     // for events that never arrive, so a disabled or changed tenant is picked up within
@@ -73,8 +74,20 @@ public sealed class Tenants : ITenants, IDisposable
         ICacheClient cacheClient,
         TimeProvider timeProvider,
         Func<string, string?> readEnvironment)
+        : this(logger, blocksSecret, cacheClient, timeProvider, readEnvironment, TenantDbConnectionProtector.FromBlocksSecret(blocksSecret))
+    {
+    }
+
+    internal Tenants(
+        ILogger<Tenants> logger,
+        IBlocksSecret blocksSecret,
+        ICacheClient cacheClient,
+        TimeProvider timeProvider,
+        Func<string, string?> readEnvironment,
+        ITenantDbConnectionProtector connectionProtector)
     {
         _logger = logger;
+        _connectionProtector = connectionProtector;
         _blocksSecret = blocksSecret;
         _cacheClient = cacheClient;
         _timeProvider = timeProvider;
@@ -156,19 +169,21 @@ public sealed class Tenants : ITenants, IDisposable
             return null;
         }
 
-        if (!TryCacheTenant(loaded, TenantCacheSource.DatabaseRead, readStartedAt))
+        var cached = TryCacheTenant(loaded, TenantCacheSource.DatabaseRead, readStartedAt);
+        if (cached is null)
         {
-            // Disabled or removed while the read was in flight: the result is stale.
+            // Disabled or removed while the read was in flight (stale result), or its
+            // connection string cannot be decrypted.
             return null;
         }
 
         if (previous is null)
         {
             // Ensure trace collection exists asynchronously without blocking
-            _ = EnsureTraceCollectionExistsAsync(loaded);
+            _ = EnsureTraceCollectionExistsAsync(cached);
         }
 
-        return loaded;
+        return cached;
     }
 
     /// <summary>
@@ -305,20 +320,21 @@ public sealed class Tenants : ITenants, IDisposable
             return null;
         }
 
-        if (!TryCacheTenant(refreshed, TenantCacheSource.DatabaseRead, readStartedAt))
+        var cached = TryCacheTenant(refreshed, TenantCacheSource.DatabaseRead, readStartedAt);
+        if (cached is null)
         {
-            // Disabled or removed while the read was in flight: the result is stale.
+            // Stale result, or its connection string cannot be decrypted.
             return null;
         }
 
-        var pathNowPresent = !string.IsNullOrWhiteSpace(refreshed.JwtTokenParameters?.PublicCertificatePath);
+        var pathNowPresent = !string.IsNullOrWhiteSpace(cached.JwtTokenParameters?.PublicCertificatePath);
 
         _logger.LogInformation(
             "Tenant re-read from database because no public certificate path was cached. TenantId: {TenantId}, PathNowPresent: {PathNowPresent}",
             tenantId,
             pathNowPresent);
 
-        return refreshed;
+        return cached;
     }
 
     public Task UpdateTenantVersionAsync(TenantCacheUpdateMessage cacheUpdate)
@@ -421,7 +437,7 @@ public sealed class Tenants : ITenants, IDisposable
 
             // An update event never puts back a tenant whose disable or remove was seen; the
             // next lookup reads the database instead.
-            if (TryCacheTenant(tenant, TenantCacheSource.UpdateEvent, CurrentRemovalEpoch()) && isNewTenant)
+            if (TryCacheTenant(tenant, TenantCacheSource.UpdateEvent, CurrentRemovalEpoch()) is not null && isNewTenant)
             {
                 // Ensure trace collection exists asynchronously without blocking the update handler
                 _ = EnsureTraceCollectionExistsAsync(tenant);
@@ -438,24 +454,35 @@ public sealed class Tenants : ITenants, IDisposable
     /// it is marked removed and any copy is evicted instead. A result whose tenant was removed
     /// after <paramref name="readStartedAt"/> is stale and dropped. While a removal mark is
     /// active only a database read started after it may re-add the tenant.
+    /// <para>
+    /// The stored connection string is decrypted here, once per load or update event, and only
+    /// the plain copy is kept in the cache entry. A tenant whose value cannot be decrypted is
+    /// not cached (an error naming the tenant is logged) and any copy already cached stays.
+    /// </para>
+    /// Returns the cached tenant, or null when nothing was cached.
     /// </summary>
-    private bool TryCacheTenant(Tenant? tenant, TenantCacheSource source, long readStartedAt)
+    private Tenant? TryCacheTenant(Tenant? tenant, TenantCacheSource source, long readStartedAt)
     {
-        if (tenant is null || string.IsNullOrWhiteSpace(tenant.TenantId)) return false;
+        if (tenant is null || string.IsNullOrWhiteSpace(tenant.TenantId)) return null;
+
+        if (tenant.IsDisabled)
+        {
+            MarkRemoved(tenant.TenantId);
+            return null;
+        }
+
+        if (!TryDecryptConnectionString(tenant))
+        {
+            return null;
+        }
 
         lock (_cacheGate)
         {
-            if (tenant.IsDisabled)
-            {
-                MarkRemovedLocked(tenant.TenantId);
-                return false;
-            }
-
             if (_removalMarks.TryGetValue(tenant.TenantId, out var mark))
             {
                 if (mark.Epoch > readStartedAt || (mark.Active && source != TenantCacheSource.DatabaseRead))
                 {
-                    return false;
+                    return null;
                 }
 
                 // A fresh read found the tenant enabled again.
@@ -463,7 +490,26 @@ public sealed class Tenants : ITenants, IDisposable
             }
 
             _tenantCache[tenant.TenantId] = new TenantCacheEntry(tenant, _timeProvider.GetUtcNow() + _cacheLifetime);
+            return tenant;
+        }
+    }
+
+    /// <summary>
+    /// Replaces the stored (maybe encrypted) connection string of a freshly read or received
+    /// tenant with the plain one. Plain stored values pass through unchanged.
+    /// </summary>
+    private bool TryDecryptConnectionString(Tenant tenant)
+    {
+        try
+        {
+            tenant.DbConnectionString = _connectionProtector.Decrypt(tenant.TenantId, tenant.DbConnectionString);
             return true;
+        }
+        catch (TenantDbConnectionProtectionException ex)
+        {
+            // The exception names the tenant and the reason, never the value or a key.
+            _logger.LogError(ex, "Tenant not cached: its database connection string cannot be decrypted. TenantId: {TenantId}", tenant.TenantId);
+            return false;
         }
     }
 
@@ -615,15 +661,16 @@ public sealed class Tenants : ITenants, IDisposable
                 return null;
             }
 
-            if (!TryCacheTenant(tenant, TenantCacheSource.DatabaseRead, readStartedAt))
+            var cached = TryCacheTenant(tenant, TenantCacheSource.DatabaseRead, readStartedAt);
+            if (cached is null)
             {
-                // Disabled or removed while the query was in flight: the result is stale.
+                // Stale result, or its connection string cannot be decrypted.
                 return null;
             }
 
             // Ensure trace collection exists asynchronously without blocking
-            _ = EnsureTraceCollectionExistsAsync(tenant);
-            return tenant;
+            _ = EnsureTraceCollectionExistsAsync(cached);
+            return cached;
         }
         catch (Exception ex)
         {

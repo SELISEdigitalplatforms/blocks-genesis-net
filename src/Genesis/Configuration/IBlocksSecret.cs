@@ -31,4 +31,11 @@ public interface IBlocksSecret
     /// 0 means unset. The <c>UserRateLimitPerSecond</c> environment variable takes priority.
     /// </summary>
     public int UserRateLimitPerSecond { get; set; }
+
+    /// <summary>
+    /// Key ring for <see cref="Tenant.DbConnectionString"/> encryption: <c>&lt;version&gt;:&lt;base64 32-byte key&gt;</c>
+    /// entries joined by <c>;</c>, first entry = current key. Empty means no key: plain values only.
+    /// See <see cref="TenantDbConnectionProtector"/>. Default member so other implementations keep compiling.
+    /// </summary>
+    public string TenantDbEncryptionKeys => string.Empty;
 }
