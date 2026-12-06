@@ -32,7 +32,7 @@ jobs:
         working-directory: ./src
         env:
           SOLUTION: ${{ env.SOLUTION_NAME }}
-        run: dotnet restore "./${SOLUTION}" -s https://api.nuget.org/v3/index.json -s https://nuget.seliseblocks.com/nuget
+        run: dotnet restore "./${SOLUTION}" -s https://api.nuget.org/v3/index.json -s https://nuget.seliseblocks.com/v3/index.json
 
       - name: Scan NuGet Vulnerabilities
         working-directory: ./src
