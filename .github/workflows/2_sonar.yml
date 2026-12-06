@@ -123,7 +123,7 @@ jobs:
         run: |
           set -euo pipefail
           dotnet-sonarscanner begin /k:"${SONAR_KEY}" /n:"${PROJECT_NAME}" /o:"${AUTHOR}" /d:sonar.token="${SONAR_TOKEN}" /d:sonar.host.url="${SONARQUBE_HOST_URL}" /d:sonar.cs.opencover.reportsPaths=coverage.xml
-          dotnet restore "./${SOLUTION}" -s https://api.nuget.org/v3/index.json -s https://nuget.selise.biz/nuget
+          dotnet restore "./${SOLUTION}" -s https://api.nuget.org/v3/index.json -s https://nuget.seliseblocks.com/nuget
           dotnet build "./${SOLUTION}" --no-incremental
           # Resolved rather than hardcoded, so a TargetFramework bump can't break this.
           test_dll=$(find ./XUnitTest/bin/Debug -name 'XUnitTest.dll' | head -n1)
