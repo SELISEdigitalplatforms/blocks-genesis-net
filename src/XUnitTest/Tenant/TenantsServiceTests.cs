@@ -587,6 +587,7 @@ public class TenantsServiceTests
         SetField(instance, "_tenantCache", new ConcurrentDictionary<string, TenantCacheEntry>());
         SetField(instance, "_timeProvider", TimeProvider.System);
         SetField(instance, "_cacheLifetime", Tenants.DefaultCacheLifetime);
+        SetField<ITenantDbConnectionProtector>(instance, "_connectionProtector", new TenantDbConnectionProtector(null));
         SetField(instance, "_tenantLoadInProgress", new ConcurrentDictionary<string, Lazy<Blocks.Genesis.Tenant?>>());
         // GetUninitializedObject skips field initializers, so every readonly field the
         // production code touches has to be seeded here explicitly.

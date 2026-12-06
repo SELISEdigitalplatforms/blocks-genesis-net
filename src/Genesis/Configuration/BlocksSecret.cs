@@ -31,6 +31,8 @@ public sealed class BlocksSecret : IBlocksSecret
     public string ProdVaultUrl { get ; set ; } = string.Empty;
     public string AllowedCorsOrigins { get; set; } = string.Empty;
     public int UserRateLimitPerSecond { get; set; }
+    // Tenant DB connection string key ring; see IBlocksSecret.TenantDbEncryptionKeys.
+    public string TenantDbEncryptionKeys { get; set; } = string.Empty;
 
     public static async Task<IBlocksSecret> ProcessBlocksSecret(VaultType vaultType = VaultType.Azure)
     {
