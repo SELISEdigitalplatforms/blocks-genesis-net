@@ -16,7 +16,9 @@ public class ReleaseEntitiesTests
         // nullable Create/Read/Update/Delete access lists ([BsonIgnoreIfNull]); default and all-null bytes are unchanged.
         // Build and Repo changed on purpose 2026-10-29 (owner decision): both gained IsCustomDomainOnly (false = deploy to
         // both domains, as before); Build gained SastReport and ScaReport ([BsonIgnoreIfNull], so absent until saved).
-        ["Blocks.Genesis.Entities.Release.Build"] = "DAD34BF77D78AD4694165B778855023E A0FDA32448218AECF843DC43597D572A 88BE8C9DC2D9B653020CE05DB7E10331",
+        // Build and Repo changed on purpose 2026-12-09 (owner decision): both gained CustomDeploymentUrls, the ordered list
+        // of custom domains ([BsonIgnoreIfNull], so default and all-null bytes are unchanged and older documents read null).
+        ["Blocks.Genesis.Entities.Release.Build"] = "6C5B14A3DB3F45BCCF71AA6D3AA09884 A0FDA32448218AECF843DC43597D572A 88BE8C9DC2D9B653020CE05DB7E10331",
         ["Blocks.Genesis.Entities.Release.BuildEventResponse"] = "3367132160B81DF9D5515A885B5B90E2 3C414B1A90A43D4BB9EF114DA7058D7B 3C414B1A90A43D4BB9EF114DA7058D7B",
         ["Blocks.Genesis.Entities.Release.Config"] = "6FA9849E1F9853C6E27B21EA9D3F748E 4C39D9ED43A5A7AFB0EB8DB06A32C897 4C39D9ED43A5A7AFB0EB8DB06A32C897",
         ["Blocks.Genesis.Entities.Release.DependencyTrackProjects"] = "278845AC5CA3540D128D868744548143 ABA5753770818794440ACEDDCD6E340F 686B0E4666C8BDEF5B261DDA164989F3",
@@ -25,7 +27,7 @@ public class ReleaseEntitiesTests
         ["Blocks.Genesis.Entities.Release.HostingProvider"] = "5E17253C00E43FE253E6FEA5CF797836 7C56A258BEA7521010CCADBC4D6DCCAC 7C56A258BEA7521010CCADBC4D6DCCAC",
         ["Blocks.Genesis.Entities.Release.MachineConfig"] = "8996975AB0B993293721DAC10C0A4C07 6C277305550CD5937D5A6D94A445C92F 6C277305550CD5937D5A6D94A445C92F",
         ["Blocks.Genesis.Entities.Release.Region"] = "403FD4B64A2AE8FA9BF74850C4EA957A F27865FBCBECDC3E2AD168DE03903785 F27865FBCBECDC3E2AD168DE03903785",
-        ["Blocks.Genesis.Entities.Release.Repo"] = "502E9DF288F1054FD1CDD7ADA01A6915 C7E52AB597492B983FFDBEF6DFBCE3A2 4E628991D5406CF56821F4E41E4C79EF",
+        ["Blocks.Genesis.Entities.Release.Repo"] = "3FEC579D233336C8E0C70A455491E53B C7E52AB597492B983FFDBEF6DFBCE3A2 4E628991D5406CF56821F4E41E4C79EF",
         ["Blocks.Genesis.Entities.Release.RepoProject"] = "94859BA0BDB5F98802F166066C741855 B143688ED381AD2C6AB76185B7638CA1 B143688ED381AD2C6AB76185B7638CA1",
         ["Blocks.Genesis.Entities.Release.RepositoryWebhook"] = "78FCB872824A70685534729C4B680858 1BD71B4551BCFB008C11A33B2211A23F BD006A8ACC08BBC4002A598FE00CE275",
         // New package classes 2026-10-29, no service class before them: the per-build analysis results on Build.
@@ -147,5 +149,84 @@ public class ReleaseEntitiesTests
         Assert.Equal(6000, finding.Description!.Length);
         Assert.Equal(77, finding.Cwes.Single().CweId);
         Assert.Equal("CVE-2026-112942", finding.Aliases.Single().CveId);
+    }
+
+    private static readonly List<string> TwoDomains = ["https://a.example.com", "https://b.example.com"];
+
+    [Fact]
+    public void RepoWithoutCustomDeploymentUrlsReadsNullAndKeepsTheSingleField()
+    {
+        var stored = new BsonDocument { { "_id", "repo-1" }, { "CustomDeploymentUrl", "https://app.example.com" } };
+
+        var read = BsonSerializer.Deserialize<Blocks.Genesis.Entities.Release.Repo>(stored);
+
+        Assert.Null(read.CustomDeploymentUrls);
+        Assert.Equal("https://app.example.com", read.CustomDeploymentUrl);
+
+        stored["CustomDeploymentUrls"] = BsonNull.Value;
+        Assert.Null(BsonSerializer.Deserialize<Blocks.Genesis.Entities.Release.Repo>(stored).CustomDeploymentUrls);
+    }
+
+    [Fact]
+    public void BuildWithoutCustomDeploymentUrlsReadsNull()
+    {
+        var stored = new BsonDocument { { "_id", "build-1" }, { "Branch", "dev" }, { "CustomDeploymentUrl", "https://app.example.com" } };
+
+        var read = BsonSerializer.Deserialize<Blocks.Genesis.Entities.Release.Build>(stored);
+
+        Assert.Null(read.CustomDeploymentUrls);
+        Assert.Equal("dev", read.Branch);
+        Assert.Equal("https://app.example.com", read.CustomDeploymentUrl);
+        Assert.Null(read.SastReport);
+    }
+
+    [Fact]
+    public void CustomDeploymentUrlsRoundTripsInOrder()
+    {
+        var repo = new Blocks.Genesis.Entities.Release.Repo { ItemId = "repo-1", CustomDeploymentUrls = [.. TwoDomains] };
+        var build = new Blocks.Genesis.Entities.Release.Build { ItemId = "build-1", CustomDeploymentUrls = [.. TwoDomains] };
+
+        var repoBson = repo.ToBsonDocument();
+        var buildBson = build.ToBsonDocument();
+
+        Assert.Equal(new BsonArray(TwoDomains), repoBson["CustomDeploymentUrls"]);
+        Assert.Equal(new BsonArray(TwoDomains), buildBson["CustomDeploymentUrls"]);
+        Assert.Equal(TwoDomains, BsonSerializer.Deserialize<Blocks.Genesis.Entities.Release.Repo>(repoBson).CustomDeploymentUrls);
+        Assert.Equal(TwoDomains, BsonSerializer.Deserialize<Blocks.Genesis.Entities.Release.Build>(buildBson).CustomDeploymentUrls);
+    }
+
+    [Fact]
+    public void CustomDeploymentUrlsKeepsValuesVerbatim()
+    {
+        List<string> stored = ["https://B.example.com", "https://b.example.com", "https://b.example.com"];
+        var doc = new BsonDocument { { "_id", "repo-2" }, { "CustomDeploymentUrls", new BsonArray(stored) } };
+
+        var read = BsonSerializer.Deserialize<Blocks.Genesis.Entities.Release.Repo>(doc);
+
+        Assert.Equal(stored, read.CustomDeploymentUrls);
+    }
+
+    [Fact]
+    public void CustomDeploymentUrlsNullWritesNoElementEmptyWritesEmptyArray()
+    {
+        Assert.False(new Blocks.Genesis.Entities.Release.Repo { ItemId = "repo-1" }.ToBsonDocument().Contains("CustomDeploymentUrls"));
+        Assert.False(new Blocks.Genesis.Entities.Release.Build { ItemId = "build-1" }.ToBsonDocument().Contains("CustomDeploymentUrls"));
+
+        var written = new Blocks.Genesis.Entities.Release.Repo { ItemId = "repo-1", CustomDeploymentUrls = [] }.ToBsonDocument();
+        Assert.Equal(new BsonArray(), written["CustomDeploymentUrls"]);
+
+        var read = BsonSerializer.Deserialize<Blocks.Genesis.Entities.Release.Repo>(written);
+        Assert.NotNull(read.CustomDeploymentUrls);
+        Assert.Empty(read.CustomDeploymentUrls);
+    }
+
+    [Fact]
+    public void CustomDeploymentUrlsHasNoTenantRulesAndCustomDeploymentUrlKeepsItsRule()
+    {
+        var rules = Blocks.Genesis.DataAccess.Rules.SystemSchemaRules.For("Repo")!;
+
+        Assert.DoesNotContain(rules.Fields.Keys, path => path.StartsWith("CustomDeploymentUrls", StringComparison.Ordinal));
+        Assert.Equal(Blocks.Genesis.DataAccess.Rules.RuleAccess.Blocked, rules.ValidationFor("CustomDeploymentUrls"));
+        Assert.Equal(Blocks.Genesis.DataAccess.Rules.RuleAccess.Warned, rules.ValidationFor("CustomDeploymentUrl"));
     }
 }
