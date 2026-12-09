@@ -21,8 +21,13 @@ public class Repo : BaseEntity
     public string DefaultDeploymentUrl { get; set; }
     [AllowRules(Validation = RuleAccess.Warned)]
     public string CustomDeploymentUrl { get; set; }
+    // The repository's custom domains in order; the first is the primary, and CustomDeploymentUrl mirrors it for
+    // older readers. Null on documents written before 2026-12. No tenant rules: blocks-release applies the
+    // CustomDeploymentUrl rules to each domain.
+    [BsonIgnoreIfNull]
+    public List<string>? CustomDeploymentUrls { get; set; }
     // True deploys to CustomDeploymentUrl alone. False (the default, and absent on older documents) deploys to
-    // both domains. Ignored while CustomDeploymentUrl is empty, so a repo is never left without a domain.
+    // both domains. Ignored while the repository has no custom domain, so a repo is never left without a domain.
     public bool IsCustomDomainOnly { get; set; }
     // The exact `namespace` param sent to Tekton at deploy time. Null/absent means no live deployment.
     // Never recomputed - it is the only value the delete path is allowed to act on.

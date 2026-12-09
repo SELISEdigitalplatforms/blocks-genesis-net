@@ -16,6 +16,9 @@ public class Build : BaseEntity
     public string RepoUrl { get; set; }
     public string DefaultDeploymentUrl { get; set; }
     public string CustomDeploymentUrl { get; set; }
+    // Repo.CustomDeploymentUrls as it was when this build was started.
+    [BsonIgnoreIfNull]
+    public List<string>? CustomDeploymentUrls { get; set; }
     // Repo.IsCustomDomainOnly as it was when this build was started.
     public bool IsCustomDomainOnly { get; set; }
     public string Commit { get; set; }
