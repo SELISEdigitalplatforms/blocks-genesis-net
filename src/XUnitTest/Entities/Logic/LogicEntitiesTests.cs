@@ -40,7 +40,9 @@ public class LogicEntitiesTests
         // FunctionEntity and FunctionVersionEntity hold bindings. Default and all-null bytes are unchanged.
         ["Blocks.Genesis.Entities.Logic.FunctionVersionEntity"] = "1D508854A6F6F77505C768155BCCD203 B694A2634134793982AE151B19C96BE8 A883ECEFB7FF79F0534BEA4AC4453754",
         ["Blocks.Genesis.Entities.Logic.Handle"] = "3CF14937A9BE619BE8EA3C3169722547 CFBA923EB5C9E3A3865F6BB22B5B95F0 B5D6C6159A9F469B4E927751ADA3FD00",
-        ["Blocks.Genesis.Entities.Logic.MailBoxEntity"] = "5A4B760AFEACA87D70EEF6721CC43B81 7F36D7AD537519D477648E7D37EB3B36 834331064FA32D1991F29812F653C62C",
+        // Filled hash changed on purpose 2026-12-14 (owner decision, story blocks-os-net-react#373 S1, blocks-genesis-net#236): MailStatus.Failed
+        // appended (the filled sample takes the last enum value) and seven nullable [BsonIgnoreIfNull] send-attempt fields; default and all-null bytes are unchanged.
+        ["Blocks.Genesis.Entities.Logic.MailBoxEntity"] = "460D8B0A8404EEB351380136DF2D9531 7F36D7AD537519D477648E7D37EB3B36 834331064FA32D1991F29812F653C62C",
         ["Blocks.Genesis.Entities.Logic.MailBoxSyncCursor"] = "8F4E7FAEC8B2AC051D50FA2F26C0E033 B9E7B4311FDDA29830742B5A830DD9C8 442A6F2C18550B080DC3C5833CC63DBF",
         ["Blocks.Genesis.Entities.Logic.NodeEntity"] = "14F629649EEAD08939439BB99B09A5F9 DABAA20032E08940B6422BF75C3260DA 8B6F35C1BA9BD2C8330F1FBC1551BFFE",
         ["Blocks.Genesis.Entities.Logic.NodeExecutionEntity"] = "DC064FABF5D162465C3E11057EEE4C71 1627B11B3101EC4AB853AEB703AEBF39 0112286DC786A8DB0A7DC4177F3A3708",

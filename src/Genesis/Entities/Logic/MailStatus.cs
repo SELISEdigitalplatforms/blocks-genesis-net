@@ -10,5 +10,7 @@ public enum MailStatus
     Complained,
     Rejected,
     Received,
-    Unknown
+    Unknown,
+    // Appended (story blocks-os-net-react#373): a send attempt that did not reach the provider. Value 7; success stays Sent.
+    Failed
 }
