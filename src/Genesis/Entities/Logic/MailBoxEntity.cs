@@ -27,4 +27,35 @@ public class MailBoxEntity
     public DateTime Date { get; set; }
     public string RawMime { get; set; }
     public bool IsInbound { get; set; }
+
+    // Send-attempt metadata (story blocks-os-net-react#373): one row per send attempt, sent or failed. Null members are not
+    // written, so rows that leave them unset (SES and inbound rows) keep their bytes, and older documents read them as null.
+
+    /// <summary>Mail id of the send attempt (the id in "Mail id: &lt;id&gt;" of the send response). Null on SES and inbound rows written before #373.</summary>
+    [BsonIgnoreIfNull]
+    public string? MailId { get; set; }
+
+    /// <summary>Template purpose of the attempt. Metadata only.</summary>
+    [BsonIgnoreIfNull]
+    public string? Purpose { get; set; }
+
+    /// <summary>Template language of the attempt.</summary>
+    [BsonIgnoreIfNull]
+    public string? Language { get; set; }
+
+    /// <summary>Provider that handled the attempt, as written by the sender service: the os MailServiceProvider name, for example "Office365Smtp" (also for Graph sends).</summary>
+    [BsonIgnoreIfNull]
+    public string? Provider { get; set; }
+
+    /// <summary>Safe, constant failure code of a failed attempt (MailFailureCode in blocks-os-net-react); never exception text. Null when sent.</summary>
+    [BsonIgnoreIfNull]
+    public string? FailureCode { get; set; }
+
+    /// <summary>Correlation id of the send request.</summary>
+    [BsonIgnoreIfNull]
+    public string? CorrelationId { get; set; }
+
+    /// <summary>True for a test mail. Null on rows written before #373.</summary>
+    [BsonIgnoreIfNull]
+    public bool? IsTestMail { get; set; }
 }
