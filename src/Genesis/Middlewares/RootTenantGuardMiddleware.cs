@@ -23,7 +23,9 @@ namespace Blocks.Genesis;
 ///   (<see cref="BlocksContext.OriginalTenantId"/>) is the root tenant too gets in. A plain console token, a machine
 ///   (client credentials) token of the root tenant, and a root token sent with another tenant's key are refused.</item>
 /// </list>
-/// A tenant lookup that throws counts as a refusal. Endpoints without a route match, endpoints that allow anonymous
+/// A tenant lookup that throws or finds no tenant counts as a refusal (fail closed): a signed-in token always belongs
+/// to a tenant that exists, and <see cref="ITenants.GetTenantByID"/> answers <c>null</c>, not an error, when its
+/// database cannot be read and the tenant is not cached. Endpoints without a route match, endpoints that allow anonymous
 /// callers, unauthenticated requests and endpoints marked <see cref="RootConsoleApiAttribute"/> are skipped.
 /// </para>
 /// <para>
@@ -97,15 +99,14 @@ public class RootTenantGuardMiddleware
     /// <summary>Null when the request may go on; otherwise why it would be refused.</summary>
     internal RootTenantGuardViolation? FindViolation(BlocksContext blocksContext)
     {
-        var tokenTenant = LookUp(blocksContext.TenantId);
-        if (tokenTenant == TenantKind.NotRoot)
+        switch (LookUp(blocksContext.TenantId))
         {
-            return null;
-        }
-
-        if (tokenTenant == TenantKind.LookupFailed)
-        {
-            return RootTenantGuardViolation.TenantLookupFailed;
+            case TenantKind.NotRoot:
+                return null;
+            case TenantKind.NotFound:
+                return RootTenantGuardViolation.TenantNotFound;
+            case TenantKind.LookupFailed:
+                return RootTenantGuardViolation.TenantLookupFailed;
         }
 
         return blocksContext.Impersonated
@@ -124,6 +125,7 @@ public class RootTenantGuardMiddleware
         return LookUp(blocksContext.OriginalTenantId) switch
         {
             TenantKind.Root => null,
+            TenantKind.NotFound => RootTenantGuardViolation.TenantNotFound,
             TenantKind.LookupFailed => RootTenantGuardViolation.TenantLookupFailed,
             _ => RootTenantGuardViolation.RequestTenantNotRoot,
         };
@@ -144,7 +146,14 @@ public class RootTenantGuardMiddleware
 
         try
         {
-            return _tenants.GetTenantByID(tenantId) is { IsRootTenant: true } ? TenantKind.Root : TenantKind.NotRoot;
+            return _tenants.GetTenantByID(tenantId) switch
+            {
+                // No tenant: the database could not be read and nothing was cached, or the tenant is disabled or gone.
+                // Either way the root tenant cannot be ruled out, so it fails closed like a lookup that throws.
+                null => TenantKind.NotFound,
+                { IsRootTenant: true } => TenantKind.Root,
+                _ => TenantKind.NotRoot,
+            };
         }
 #pragma warning disable CA1031 // Fail closed: whatever the lookup throws, the tenant may be the root tenant.
         catch (Exception)
@@ -190,6 +199,7 @@ public class RootTenantGuardMiddleware
     {
         NotRoot,
         Root,
+        NotFound,
         LookupFailed,
     }
 }
@@ -208,6 +218,12 @@ internal enum RootTenantGuardViolation
 
     /// <summary>A tenant lookup threw, so the root tenant could not be ruled out.</summary>
     TenantLookupFailed,
+
+    /// <summary>
+    /// A tenant lookup found no tenant (its database could not be read and the tenant was not cached, or the tenant is
+    /// disabled or gone), so the root tenant could not be ruled out.
+    /// </summary>
+    TenantNotFound,
 }
 
 internal static partial class RootTenantGuardLog
