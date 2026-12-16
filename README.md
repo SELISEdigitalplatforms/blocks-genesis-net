@@ -244,14 +244,14 @@ All types below live in the `Blocks.Genesis` namespace.
 |---|---|
 | Bootstrap | `ApplicationConfigurations` (`ConfigureLogAndSecretsAsync`, `ResolveVaultType`, `ConfigureKestrel`, `ConfigureApiEnv`, `ConfigureWorkerEnv`, `ConfigureServices`, `ConfigureApi`, `ConfigureWorker`, `ConfigureMiddleware`, `ConfigureMicroserviceMiddleware`, `ConfigureApiBranchMiddleware`) |
 | Request context | `BlocksContext` (tenant, user, roles, permissions of the current request), `TokenHelper` |
-| Authorization | `ProtectedEndPointAttribute` (resource-based access check), `SecretEndPointAttribute` (HMAC shared-secret check via the `Secret` header) |
+| Authorization | `ProtectedEndPointAttribute` (resource-based access check), `SecretEndPointAttribute` (HMAC shared-secret check via the `Secret` header), `RootConsoleApiAttribute` (lets a root tenant token without impersonation call the endpoint; see [Root tenant guard](#root-tenant-guard)) |
 | Messaging | `IMessageClient`, `IConsumer<T>`, `ConsumerMessage<T>`, `MessageConfiguration`, `AzureServiceBusConfiguration`, `RabbitMqConfiguration`, `ConsumerSubscription`, `RoutingTable` |
 | Data | `IDbContextProvider` (MongoDB collections per tenant), `ICacheClient` (Redis strings, hashes, pub/sub) |
 | Tenancy | `ITenants`, `Tenant`, `TenantValidationMiddleware` |
 | HTTP and gRPC | `IHttpService` (typed HTTP calls with header propagation), `IGrpcClientFactory`, `GrpcClientInterceptor`, `GrpcServerInterceptor` |
 | Delegated access | `IDelegatedTokenProvider` (`GetAuthorizationHeadersAsync`, `GetTokenAsync`), `DelegatedTokenContext`, `IDelegationGrantStore`, `IDelegationGrantFactory`, `IDelegationTokenEndpointResolver`, `DelegationSignature`, `DelegationConstants`, `DelegationGrantRecord` |
 | Utilities | `ICryptoService` (SHA-256 hash, HMAC-SHA256, constant-time comparison), `IVault`, `VaultType` |
-| Middleware | `GlobalExceptionHandlerMiddleware`, `RequestMetricsMiddleware`, `TenantValidationMiddleware` |
+| Middleware | `GlobalExceptionHandlerMiddleware`, `RequestMetricsMiddleware`, `TenantValidationMiddleware`, `RootTenantGuardMiddleware`, `RootTenantGuardExtensions.UseRootTenantGuard`, `RootTenantGuardSettings`, `RootTenantGuardMode` |
 | API docs | `BlocksApiDocExtensions.AddBlocksSwagger`, `BlocksSwaggerOptions` |
 | Exceptions | `BlocksException`, `BlocksValidationException`, `BlocksAuthenticationException`, `BlocksNotFoundException`, `BlocksRateLimitException` |
 
@@ -283,6 +283,7 @@ With Azure Key Vault the same names are used without the `BlocksSecret__` prefix
 |---|---|---|
 | `BLOCKS_VAULT_TYPE` | none | Overrides the vault type passed to `ResolveVaultType` |
 | `UserRateLimitPerSecond` | none | Per-subject rate limit for this service; overrides the vault value (default `100`) |
+| `RootTenantGuardMode` | `Audit` | `Off`, `Audit` or `Enforce`: what the [root tenant guard](#root-tenant-guard) does with a root tenant request it would refuse. Missing or unknown means `Audit` |
 | `HTTP1_PORT` | `5000` | Kestrel HTTP/1.1 listener (REST) |
 | `HTTP2_PORT` | `5001` | Kestrel HTTP/2 listener (gRPC) |
 | `ServiceBusConnectionString` | none | When set, logs and traces are forwarded to the LMT pipeline over the message bus instead of being written directly to MongoDB |
@@ -299,7 +300,7 @@ Every API service exposes health endpoints: `/ping` (all checks), `/health/live`
 
 Middleware order set up by `ConfigureMiddleware`:
 
-`HSTS -> CORS -> Health endpoints -> Swagger (when configured) -> Routing -> TenantValidation -> GlobalExceptionHandler -> Authentication -> Authorization -> UserRateLimit -> OnboardingApiAccess -> Antiforgery -> Controllers`
+`HSTS -> CORS -> Health endpoints -> Swagger (when configured) -> Routing -> TenantValidation -> GlobalExceptionHandler -> Authentication -> Authorization -> UserRateLimit -> OnboardingApiAccess -> RootTenantGuard -> Antiforgery -> Controllers`
 
 ## Rate limiting per user and per OAuth client
 
@@ -345,6 +346,58 @@ Rejections are written directly and are not logged. `BlocksRateLimitException` t
 **Client guidance.** Honor `Retry-After`: wait 30 s before retrying a 429. Retrying during the cooldown does not extend it, but every such retry is rejected.
 
 **`HttpService` and downstream 429.** A 429 no longer counts toward `HttpService`'s circuit breaker. It is retried only when it has a `Retry-After` (seconds or HTTP-date) shorter than the time left in the request timeout; otherwise the 429 is returned to the caller at once. With Genesis's own `Retry-After: 30` and the default 30 s timeout, an internal 429 is returned without retrying. 5xx, timeout and connection-failure handling is unchanged.
+
+## Root tenant guard
+
+**Why.** A penetration test found that the root tenant's own data could be reached with an ordinary console sign-in. Every console user signs in to the root tenant, and that sign-in holds every root permission, because an impersonated token's permissions are checked in the root tenant and a project member's role has to find them there. A plain console token therefore passes `[ProtectedEndPoint]` on the root tenant's own data. blocks-os closed the reported endpoints with its own `[RootTenantGuard]` attribute; `RootTenantGuardMiddleware` applies the same rule to every endpoint of every Genesis service, so an endpoint nobody has reviewed yet is covered too.
+
+**Rule.** Decided on the token's tenant (`tenant_id`, the tenant a request reads and writes). The root tenant is the tenant flagged `IsRootTenant`; no tenant id or role name is in code.
+
+| Token's tenant | Token | Request tenant (`x-blocks-key`) | Result | `Reason` in the log |
+|---|---|---|---|---|
+| not root | any | any | not touched | |
+| root | impersonation (`impersonated` claim) | root | allowed | |
+| root | impersonation | missing or not root | refused | `RequestTenantNotRoot` |
+| root | not an impersonation: a console user's own token, or a machine (`client_credentials`) token | missing or root | refused | `PlainRootToken` |
+| root | not an impersonation | another tenant | refused | `CrossTenantRootToken` |
+| the tenant lookup throws | | | refused (fail closed) | `TenantLookupFailed` |
+
+A tenant the lookup does not find is not root. Never checked: requests that match no endpoint, endpoints with `[AllowAnonymous]`, unauthenticated requests, and endpoints marked `[RootConsoleApi]`.
+
+**Modes.** "Refused" above depends on the service's `RootTenantGuardMode` environment variable (including `.env`), read once at startup:
+
+| Mode | A request the rule refuses |
+|---|---|
+| `Audit` (**default**: also when the variable is missing or not one of the three values) | goes on to the endpoint; one warning is logged |
+| `Enforce` | gets `403` with `{"Errors":{"Message":"Forbidden: Root_Tenant_Token_Not_Allowed"},"IsSuccess":false}` and does not reach the endpoint; one warning is logged |
+| `Off` | goes on; nothing is logged |
+
+Values are matched without case. An unknown value logs one startup warning, and one information line logs the mode and its source (`environment` or `default`). Upgrading Genesis therefore refuses nothing: it only adds warnings.
+
+**Log line.** One warning per refused request, event id `8201`, for example:
+
+```
+Root tenant guard Audited: GET api/Secrets/Gets (Identifier.Api.SecretsController.Gets (Identifier.Api)). Reason=PlainRootToken TenantId=<root tenant id> SubjectType=user SubjectId=<user id> Impersonated=False
+```
+
+`Audited` becomes `Refused` in `Enforce`. The route is the endpoint's route template, not the request path. `SubjectType` is `user` (`user_id`) or `client` (`client_id` of a machine token). Tokens, headers, query strings and bodies are never logged.
+
+**Marking console endpoints.** An endpoint the console calls on purpose with its own sign-in (for example listing the caller's projects) gets `[RootConsoleApi]`: on the action, or on the controller when every action of it is such an endpoint (the attribute is inherited by derived controllers). A minimal API uses `.WithMetadata(new RootConsoleApiAttribute())`. Use it sparingly: such an endpoint must check itself what the caller may do, for example by scoping the data to `BlocksContext.UserId`, because every console user holds every root permission and `[ProtectedEndPoint]` alone does not keep one console user away from another's data.
+
+**Machine tokens.** A `client_credentials` token of the root tenant is refused like a console token. A caller that uses one on another service, such as blocks-agents' root admin token, has to move to the project's own credential or an impersonation, or the endpoint it calls has to be marked `[RootConsoleApi]`.
+
+**Root tokens sent to another tenant.** A root token sent with another tenant's `x-blocks-key` still acts on the root tenant's data (the data layer follows the token's tenant), so it is refused as `CrossTenantRootToken`, also on paths that `OnboardingApiAccess`'s `AllowedApis` list lets through. Check these in the audit warnings before enforcing.
+
+**Pipeline position.** `ConfigureApiBranchMiddleware` (and so `ConfigureMiddleware`) adds the guard after `UseAuthentication()`, `UseAuthorization()`, `UserRateLimit` and `OnboardingApiAccess`, and before the `afterAuthorization` hook and the endpoints. After authentication, so the token's claims are known; after the permission check, the rate limit and the onboarding list, so the audit warnings list exactly the requests `Enforce` would newly refuse and none that are refused anyway (a refused request still counts toward the rate limit). A service that builds its own pipeline adds it with `app.UseRootTenantGuard()` after `UseAuthentication()` and `UseAuthorization()`.
+
+**Rollout, per service.**
+
+1. Upgrade Genesis. The service runs in `Audit` on every environment.
+2. On dev, use the console and the service's callers, then read the warnings (event id `8201`, `Root tenant guard Audited`), grouped by endpoint and `Reason`.
+3. Mark the endpoints the console must reach with its own sign-in `[RootConsoleApi]`, with their own check of what the caller may do. Fix machine callers, or mark the endpoints they call. Every other warning is a request the guard is meant to stop.
+4. Set `RootTenantGuardMode=Enforce` on dev and check the console flows again.
+5. Then `Enforce` on stg, then on prod.
+6. Once `Enforce` is live for blocks-os, its own `[RootTenantGuard]` attributes (the `RootTenantGuard` policy) can be removed: the middleware applies the same rule.
 
 ## Repository layout
 

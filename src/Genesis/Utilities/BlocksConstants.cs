@@ -56,6 +56,12 @@ public static class BlocksConstants
     public const string UserRateLimitEnvironmentVariable = "UserRateLimitPerSecond";
 
     /// <summary>
+    /// Environment variable that sets the root tenant guard mode of one service: <c>Off</c>, <c>Audit</c> or
+    /// <c>Enforce</c>. Missing or unknown means <c>Audit</c>.
+    /// </summary>
+    public const string RootTenantGuardModeEnvironmentVariable = "RootTenantGuardMode";
+
+    /// <summary>
     /// Prefix of every rate-limit Redis key: <c>ratelimit:{service}:{tenant}:{type}:{id}</c>.
     /// </summary>
     public const string RateLimitKeyPrefix = "ratelimit";

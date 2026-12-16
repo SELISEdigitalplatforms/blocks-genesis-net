@@ -159,6 +159,9 @@ public static class ApplicationConfigurations
             return string.IsNullOrWhiteSpace(configuredName) ? _serviceName : configuredName;
         });
 
+        // Root tenant guard mode (Off, Audit or Enforce; Audit when unset), resolved when the pipeline is built.
+        services.AddRootTenantGuard();
+
         // Delegated access must be registered before the message client: the client depends on
         // IDelegationGrantFactory to stamp the DelegationGrant header at send time.
         services.AddBlocksDelegation();
@@ -378,6 +381,10 @@ public static class ApplicationConfigurations
         app.UseMiddleware<UserRateLimitMiddleware>();
 
         app.UseMiddleware<OnboardingApiAccessMiddleware>((object)tenantPrefixes);
+
+        // After the permission check, the rate limit and the onboarding list: in Audit mode the guard then logs
+        // exactly the requests Enforce would newly refuse, and none that are refused anyway.
+        app.UseRootTenantGuard();
 
         afterAuthorization?.Invoke(app);
     }

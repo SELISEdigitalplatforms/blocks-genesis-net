@@ -166,7 +166,7 @@ MaxFailedBatches=100
 
 ## Middleware pipeline (API)
 
-`HSTS -> CORS -> Health endpoints (/ping, /health/live, /health/ready) -> Swagger (when configured) -> Routing -> TenantValidation -> GlobalExceptionHandler -> Authentication -> Authorization -> UserRateLimit -> OnboardingApiAccess -> Antiforgery -> Controllers`
+`HSTS -> CORS -> Health endpoints (/ping, /health/live, /health/ready) -> Swagger (when configured) -> Routing -> TenantValidation -> GlobalExceptionHandler -> Authentication -> Authorization -> UserRateLimit -> OnboardingApiAccess -> RootTenantGuard -> Antiforgery -> Controllers`
 
 ## Root cross-tenant API access
 
@@ -175,6 +175,17 @@ MaxFailedBatches=100
 - The list is read at most once per 5 minutes per service instance, including when it is missing or empty, so a change to `AllowedApis` applies within 5 minutes. Non-string and blank entries are ignored.
 - A path not in the list gets `403` with `"Forbidden: Cross_Tenant_Access_Not_Allowed"`.
 - If the read fails or takes more than 2 s, the last good list keeps being used and the read is retried after 30 s. If no list has loaded yet, the request gets **`503 Service Unavailable`** with `Retry-After: 30` and `"Service_Unavailable: Os_Allowed_Apis_Unavailable"` until a read succeeds; retries are again 30 s apart.
+
+## Root tenant guard
+
+Every console user signs in to the root tenant with every root permission, so a plain console token passed `[ProtectedEndPoint]` on the root tenant's own data (a penetration test finding). `RootTenantGuardMiddleware` now checks every endpoint: when the token's tenant (`tenant_id`) is the root tenant (`IsRootTenant`), only an impersonation into root whose request tenant (`x-blocks-key`) is root too may go on. A console user's own token, a root machine (`client_credentials`) token and a root token sent with another tenant's key are refused; so is a request whose tenant lookup throws. Tokens of every other tenant are not touched.
+
+- Mode, from the `RootTenantGuardMode` environment variable: `Audit` (**default**, also for a missing or unknown value) lets the request through and logs one warning (event id `8201`, `Root tenant guard Audited: ...` with the route, endpoint, reason, tenant and user or client id); `Enforce` answers `403` with `"Forbidden: Root_Tenant_Token_Not_Allowed"`; `Off` does nothing.
+- Skipped: requests without an endpoint, `[AllowAnonymous]` endpoints, unauthenticated requests, and endpoints marked `[RootConsoleApi]` (action or controller, inherited). Mark only endpoints the console calls with its own sign-in on purpose, and check in the endpoint what the caller may do.
+- It runs after `UseAuthorization()`, the rate limit and `OnboardingApiAccess`. A service with its own pipeline adds it with `app.UseRootTenantGuard()`.
+- Rollout per service: `Audit` on dev, read the warnings, mark the console endpoints and fix machine callers, then `Enforce` on dev, stg and prod.
+
+See the repository README for the rule table and the full rollout.
 
 ## Rate limiting
 
@@ -209,6 +220,7 @@ Use `.env.example` as the baseline for environment variables.
 - `OnboardingApiAccessMiddleware` now reads the root `AllowedApis` only for root cross-tenant requests, caches it for 5 minutes (an empty or missing list included), and answers those requests with `503` and `Retry-After: 30` instead of a `500` when the list cannot be loaded and none has loaded before. A list that was already loaded is now refreshed every 5 minutes instead of only on restart. Its public constructor now throws `ArgumentNullException` for a null `blocksSecret`, and it creates its root MongoDB client when the pipeline is built, so an invalid `DatabaseConnectionString` fails at startup instead of at the first request.
 - 4.6.2 removes the Blocks Event Trigger forwarder (breaking): `IBlocksEventTriggerForwarder`, `BlocksEventTriggerMessage`, `BlocksEventCatalogEntry`, `BlocksEventTriggerConstants` and the message clients' forwarder constructors are gone. Message clients no longer forward sends; publish an action with `IActionPublisher` instead.
 - 4.6.3: the publisher reads the tenant entry `actions:<name>` (`ActionConstants.ActionKey`, one entry per switched-on action, written by OS) instead of the tenant `actions` list. A tenant `actions` list written by 4.6.2-era OS is ignored.
+- The root tenant guard is new and runs in `Audit` unless `RootTenantGuardMode` says otherwise: nothing is refused on upgrade, but root tenant requests that `Enforce` would refuse now log a warning. Set `RootTenantGuardMode=Enforce` per service after marking its console endpoints `[RootConsoleApi]`. blocks-os's own `[RootTenantGuard]` attributes can be removed once it runs in `Enforce`.
 
 ## License
 
