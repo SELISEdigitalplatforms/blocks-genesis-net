@@ -5,7 +5,10 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Routing.Patterns;
 using Microsoft.Extensions.Logging;
+using MongoDB.Driver;
 using Moq;
+using StackExchange.Redis;
+using System.Reflection;
 using System.Text;
 using XUnitTest.TestDoubles;
 
@@ -53,14 +56,45 @@ public class RootTenantGuardMiddlewareTests : IDisposable
         AssertPassedSilently(run);
     }
 
-    [Fact]
-    public async Task UnknownTokenTenant_IsNotRoot()
+    // ---- a tenant the lookup does not find fails closed ----
+
+    [Theory]
+    [InlineData(RootTenantGuardMode.Audit)]
+    [InlineData(RootTenantGuardMode.Enforce)]
+    public async Task TokenTenantNotFound_FailsClosed(RootTenantGuardMode mode)
     {
+        // GetTenantByID answers null, not an error, when its database cannot be read and the tenant is not cached (or
+        // when the tenant is disabled or gone), so a missing tenant may be the root tenant.
         SetToken("deleted-tenant", "deleted-tenant");
+
+        var run = await RunAsync(mode, ApiEndpoint());
+
+        AssertViolation(run, mode, "TenantNotFound");
+    }
+
+    [Fact]
+    public async Task ImpersonatedIntoRoot_WithRequestTenantNotFound_FailsClosed()
+    {
+        SetToken(RootTenant, "deleted-tenant", impersonated: true);
 
         var run = await RunAsync(RootTenantGuardMode.Enforce, ApiEndpoint());
 
-        AssertPassedSilently(run);
+        AssertRefused(run, "TenantNotFound");
+    }
+
+    [Theory]
+    [InlineData(RootTenant)]
+    [InlineData(ProjectTenant)]
+    public async Task DatabaseDown_WithNothingCached_FailsClosed_WithTheRealTenantLookup(string tokenTenant)
+    {
+        // The real lookup, not a stub: its database read throws and nothing is cached (a pod that has just started),
+        // so it logs the error and answers null. The guard must not read that as "not root".
+        SetToken(tokenTenant, tokenTenant);
+        var tenants = TenantsWithDatabaseDown();
+
+        var run = await RunAsync(RootTenantGuardMode.Enforce, ApiEndpoint(), tenants);
+
+        AssertRefused(run, "TenantNotFound");
     }
 
     // ---- a root token that is not an impersonation ----
@@ -350,6 +384,14 @@ public class RootTenantGuardMiddlewareTests : IDisposable
     private static async Task<GuardRun> RunAsync(RootTenantGuardMode mode, Endpoint? endpoint, Mock<ITenants>? tenants = null)
     {
         tenants ??= CreateTenants();
+        return await RunAsync(mode, endpoint, tenants.Object, tenants);
+    }
+
+    private static Task<GuardRun> RunAsync(RootTenantGuardMode mode, Endpoint? endpoint, ITenants tenants) =>
+        RunAsync(mode, endpoint, tenants, new Mock<ITenants>());
+
+    private static async Task<GuardRun> RunAsync(RootTenantGuardMode mode, Endpoint? endpoint, ITenants tenantsUsed, Mock<ITenants> tenants)
+    {
         var logger = new RecordingLogger<RootTenantGuardMiddleware>();
         var nextCalled = false;
         var middleware = new RootTenantGuardMiddleware(
@@ -358,7 +400,7 @@ public class RootTenantGuardMiddlewareTests : IDisposable
                 nextCalled = true;
                 return Task.CompletedTask;
             },
-            tenants.Object,
+            tenantsUsed,
             logger,
             new RootTenantGuardSettings(mode, RootTenantGuardSettings.EnvironmentSource));
 
@@ -373,6 +415,36 @@ public class RootTenantGuardMiddlewareTests : IDisposable
 
         await middleware.InvokeAsync(context);
         return new GuardRun(context, nextCalled, logger, tenants);
+    }
+
+    /// <summary>The real <see cref="Tenants"/>, whose database read always throws and whose cache is empty.</summary>
+    private static Tenants TenantsWithDatabaseDown()
+    {
+        var cacheClient = new Mock<ICacheClient>();
+        cacheClient
+            .Setup(c => c.SubscribeAsync(It.IsAny<string>(), It.IsAny<Action<RedisChannel, RedisValue>>()))
+            .Returns(Task.CompletedTask);
+        var secret = new Mock<IBlocksSecret>();
+        secret.SetupGet(s => s.DatabaseConnectionString).Returns("mongodb://127.0.0.1:1");
+        secret.SetupGet(s => s.RootDatabaseName).Returns("tenants-down");
+
+        var collection = new Mock<IMongoCollection<Blocks.Genesis.Tenant>>();
+        collection
+            .Setup(c => c.FindSync(
+                It.IsAny<FilterDefinition<Blocks.Genesis.Tenant>>(),
+                It.IsAny<FindOptions<Blocks.Genesis.Tenant, Blocks.Genesis.Tenant>>(),
+                It.IsAny<CancellationToken>()))
+            .Throws(new TimeoutException("database unavailable"));
+        var database = new Mock<IMongoDatabase>();
+        database
+            .Setup(d => d.GetCollection<Blocks.Genesis.Tenant>(It.IsAny<string>(), It.IsAny<MongoCollectionSettings>()))
+            .Returns(collection.Object);
+
+        var tenants = new Tenants(new Mock<ILogger<Tenants>>().Object, secret.Object, cacheClient.Object);
+        typeof(Tenants)
+            .GetField("_database", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(tenants, database.Object);
+        return tenants;
     }
 
     private static Mock<ITenants> CreateTenants()
