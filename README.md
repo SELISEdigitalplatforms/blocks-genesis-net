@@ -361,8 +361,9 @@ Rejections are written directly and are not logged. `BlocksRateLimitException` t
 | root | not an impersonation: a console user's own token, or a machine (`client_credentials`) token | missing or root | refused | `PlainRootToken` |
 | root | not an impersonation | another tenant | refused | `CrossTenantRootToken` |
 | the tenant lookup throws | | | refused (fail closed) | `TenantLookupFailed` |
+| the tenant lookup finds no tenant | | | refused (fail closed) | `TenantNotFound` |
 
-A tenant the lookup does not find is not root. Never checked: requests that match no endpoint, endpoints with `[AllowAnonymous]`, unauthenticated requests, and endpoints marked `[RootConsoleApi]`.
+A signed-in token always belongs to a tenant that exists, and the tenant lookup answers "not found", not an error, when its database cannot be read and the tenant is not cached (a pod that has just started while the database is down). So a tenant it does not find counts as a refusal too; a disabled or deleted tenant's token is refused the same way. Never checked: requests that match no endpoint, endpoints with `[AllowAnonymous]`, unauthenticated requests, and endpoints marked `[RootConsoleApi]`.
 
 **Modes.** "Refused" above depends on the service's `RootTenantGuardMode` environment variable (including `.env`), read once at startup:
 
