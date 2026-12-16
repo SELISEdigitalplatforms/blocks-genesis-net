@@ -18,6 +18,7 @@ public class GeneratedLogContractTests
     [InlineData("Blocks.Genesis.HttpServiceLog, Blocks.Genesis")]
     [InlineData("Blocks.Genesis.ConfigureAzureServiceBusLog, Blocks.Genesis")]
     [InlineData("Blocks.Genesis.Health.GenesisHealthPingLog, Blocks.Genesis")]
+    [InlineData("Blocks.Genesis.RootTenantGuardLog, Blocks.Genesis")]
     [InlineData("SeliseBlocks.LMT.Client.LmtServiceBusSenderLog, Blocks.LMT.Client")]
     public void LogMethods_ShouldEmitDeclaredEventIdAndLevel_AndSkipWhenDisabled(string typeName)
     {
@@ -61,6 +62,7 @@ public class GeneratedLogContractTests
         if (type == typeof(long)) return 2L;
         if (type == typeof(double)) return 1.5d;
         if (type == typeof(bool)) return true;
+        if (type.IsEnum) return Enum.GetValues(type).GetValue(0);
         if (type == typeof(TimeSpan)) return TimeSpan.FromSeconds(1);
         if (type == typeof(DateTimeOffset)) return DateTimeOffset.UtcNow;
         if (typeof(Exception).IsAssignableFrom(type)) return new InvalidOperationException("boom");
