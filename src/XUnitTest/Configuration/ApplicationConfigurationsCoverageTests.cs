@@ -183,6 +183,19 @@ public class ApplicationConfigurationsCoverageTests
         Assert.Equal("svc-fallback", GetServiceAccessResourceName());
     }
 
+    [Fact]
+    public void ConfigureApi_ShouldNotExposeJsonInputFormatterExceptionMessages()
+    {
+        var services = new ServiceCollection();
+
+        ApplicationConfigurations.ConfigureApi(services, "svc-json-options");
+
+        using var provider = services.BuildServiceProvider();
+        var jsonOptions = provider.GetRequiredService<IOptions<Microsoft.AspNetCore.Mvc.JsonOptions>>().Value;
+
+        Assert.False(jsonOptions.AllowInputFormatterExceptionMessages);
+    }
+
     [Theory]
     [InlineData(null, "api")]
     [InlineData("   ", "api")]

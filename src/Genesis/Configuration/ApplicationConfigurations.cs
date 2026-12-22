@@ -237,7 +237,11 @@ public static class ApplicationConfigurations
         {
             options.Conventions.Insert(0, new ApiRoutePrefixConvention(normalizedPrefix));
             options.Filters.Add<ProtectedEndPointResourceFilter>();
-        });
+        })
+        // A malformed or mistyped JSON body still gets a 400 with the same error keys, but the
+        // message is the generic "The input was not valid." so serializer exception text (internal
+        // type names, parse positions) is not returned to clients.
+        .AddJsonOptions(o => o.AllowInputFormatterExceptionMessages = false);
 
         services.AddHttpClient();
 
