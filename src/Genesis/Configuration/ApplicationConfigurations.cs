@@ -14,6 +14,7 @@ using MongoDB.Driver;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
 using Serilog;
+using Serilog.Events;
 using System.Diagnostics;
 
 namespace Blocks.Genesis;
@@ -41,6 +42,13 @@ public static class ApplicationConfigurations
         }
 
         Log.Logger = new LoggerConfiguration()
+            // ASP.NET's framework logging writes the full request URL and the redirect target,
+            // query strings included, at Information. Query strings can carry sensitive values,
+            // so raise just these two framework categories to Warning. Every request is still
+            // recorded as an OpenTelemetry trace, and application logs and any Warning/Error
+            // framework logs are unaffected.
+            .MinimumLevel.Override("Microsoft.AspNetCore.Hosting", LogEventLevel.Warning)
+            .MinimumLevel.Override("Microsoft.AspNetCore.Mvc.Infrastructure", LogEventLevel.Warning)
             .Enrich.FromLogContext()
             .Enrich.With<TraceContextEnricher>()
             .Enrich.WithEnvironmentName()
