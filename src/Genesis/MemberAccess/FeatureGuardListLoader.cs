@@ -64,11 +64,17 @@ internal sealed class FeatureGuardListLoader : IDisposable
 
     private async Task RunAsync()
     {
-        await LoadOnceAsync(CancellationToken.None).ConfigureAwait(false);
-        lock (_timerGate)
+        try
         {
-            // One-shot timer, armed again after each read, so two reads never overlap.
-            _timer?.Change(Current is null ? RetryInterval : RefreshInterval, Timeout.InfiniteTimeSpan);
+            await LoadOnceAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_timerGate)
+            {
+                // One-shot timer, armed again after each read (whatever happened), so two reads never overlap.
+                _timer?.Change(Current is null ? RetryInterval : RefreshInterval, Timeout.InfiniteTimeSpan);
+            }
         }
     }
 
