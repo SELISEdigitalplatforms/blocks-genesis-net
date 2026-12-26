@@ -251,7 +251,8 @@ All types below live in the `Blocks.Genesis` namespace.
 | HTTP and gRPC | `IHttpService` (typed HTTP calls with header propagation), `IGrpcClientFactory`, `GrpcClientInterceptor`, `GrpcServerInterceptor` |
 | Delegated access | `IDelegatedTokenProvider` (`GetAuthorizationHeadersAsync`, `GetTokenAsync`), `DelegatedTokenContext`, `IDelegationGrantStore`, `IDelegationGrantFactory`, `IDelegationTokenEndpointResolver`, `DelegationSignature`, `DelegationConstants`, `DelegationGrantRecord` |
 | Utilities | `ICryptoService` (SHA-256 hash, HMAC-SHA256, constant-time comparison), `IVault`, `VaultType` |
-| Middleware | `GlobalExceptionHandlerMiddleware`, `RequestMetricsMiddleware`, `TenantValidationMiddleware`, `RootTenantGuardMiddleware`, `RootTenantGuardExtensions.UseRootTenantGuard`, `RootTenantGuardSettings`, `RootTenantGuardMode` |
+| Middleware | `GlobalExceptionHandlerMiddleware`, `RequestMetricsMiddleware`, `TenantValidationMiddleware`, `RootTenantGuardMiddleware`, `RootTenantGuardExtensions.UseRootTenantGuard`, `RootTenantGuardSettings`, `RootTenantGuardMode`, `MemberAccessExtensions.UseMemberAccess`, `MemberAccessSettings`, `MemberAccessMode` |
+| Member access | `IMemberAccess`, `MemberAccess`, `HttpContext.GetMemberAccess()`, `ProjectFeatureGuards`, `ProjectFeature`, `ProjectFeatureOperation` |
 | API docs | `BlocksApiDocExtensions.AddBlocksSwagger`, `BlocksSwaggerOptions` |
 | Exceptions | `BlocksException`, `BlocksValidationException`, `BlocksAuthenticationException`, `BlocksNotFoundException`, `BlocksRateLimitException` |
 
@@ -284,6 +285,7 @@ With Azure Key Vault the same names are used without the `BlocksSecret__` prefix
 | `BLOCKS_VAULT_TYPE` | none | Overrides the vault type passed to `ResolveVaultType` |
 | `UserRateLimitPerSecond` | none | Per-subject rate limit for this service; overrides the vault value (default `100`) |
 | `RootTenantGuardMode` | `Audit` | `Off`, `Audit` or `Enforce`: what the [root tenant guard](#root-tenant-guard) does with a root tenant request it would refuse. Missing or unknown means `Audit` |
+| `MemberAccessMode` | `Off` | `Off`, `Audit` or `Enforce`: whether the [member access check](#member-access-check-for-environment-sessions) runs and what it does with an environment session request it would refuse. Missing, blank or unknown means `Off` (unknown also logs one warning) |
 | `HTTP1_PORT` | `5000` | Kestrel HTTP/1.1 listener (REST) |
 | `HTTP2_PORT` | `5001` | Kestrel HTTP/2 listener (gRPC) |
 | `ServiceBusConnectionString` | none | When set, logs and traces are forwarded to the LMT pipeline over the message bus instead of being written directly to MongoDB |
@@ -300,7 +302,7 @@ Every API service exposes health endpoints: `/ping` (all checks), `/health/live`
 
 Middleware order set up by `ConfigureMiddleware`:
 
-`HSTS -> CORS -> Health endpoints -> Swagger (when configured) -> Routing -> TenantValidation -> GlobalExceptionHandler -> Authentication -> Authorization -> UserRateLimit -> OnboardingApiAccess -> RootTenantGuard -> Antiforgery -> Controllers`
+`HSTS -> CORS -> Health endpoints -> Swagger (when configured) -> Routing -> TenantValidation -> GlobalExceptionHandler -> Authentication -> Authorization -> UserRateLimit -> OnboardingApiAccess -> RootTenantGuard -> MemberAccess (only when `MemberAccessMode` is `Audit` or `Enforce`) -> Antiforgery -> Controllers`
 
 ## Rate limiting per user and per OAuth client
 
@@ -399,6 +401,85 @@ Root tenant guard Audited: GET api/Secrets/Gets (Identifier.Api.SecretsControlle
 4. Set `RootTenantGuardMode=Enforce` on dev and check the console flows again.
 5. Then `Enforce` on stg, then on prod.
 6. Once `Enforce` is live for blocks-os, its own `[RootTenantGuard]` attributes (the `RootTenantGuard` policy) can be removed: the middleware applies the same rule.
+
+## Member access check for environment sessions
+
+**Why.** A project owner chooses, per environment, which console menus a member may use and which actions they may take there. Hiding a menu is not a protection on its own, so every service applies that choice to every request made with an environment session (a token whose signed `impersonated` claim is true; its tenant is the environment and its user is the console user). The permission check (`[ProtectedEndPoint]`) and the root tenant guard stay as they are; this check runs after them and can only narrow.
+
+**Setting.** `MemberAccessMode` environment variable (including `.env`), read once when the pipeline is built, case ignored:
+
+| Value | Effect |
+|---|---|
+| missing, blank or `Off` (**default**) | the middleware is not added; no document is read and no timer runs. Upgrading Genesis changes nothing |
+| `Audit` | decide and log one warning per request `Enforce` would refuse; never refuse |
+| `Enforce` | refuse |
+| anything else | `Off`, with one warning that names the variable (not the value) |
+
+**The list document.** One document per service in the root key-value store, single-value key `project-feature-guards:{ServiceName}` (`IBlocksSecret.ServiceName`). It is data, loaded by the service's author; Genesis has no list in code.
+
+```json
+{
+  "service": "example-service",
+  "features": [
+    { "id": "secrets", "label": "Secret", "group": "Secrets & Configs",
+      "operations": [
+        { "id": "view", "label": "View secrets" },
+        { "id": "reveal", "label": "Reveal value", "warn": "Shows the secret in plain text" } ] }
+  ],
+  "endpoints": {
+    "example::secret::gets": ["secrets::view"],
+    "example::secret::get-value": ["secrets::reveal"],
+    "POST /api/os/Webhooks/Save": ["webhooks::manage"],
+    "ANY /api/data/gateway": ["data-gateway::read-records", "data-gateway::change-records"],
+    "GET /api/iam/me": ["open"]
+  }
+}
+```
+
+- `features` describes what can be granted (`id`, `label`, `group`, `operations`, optional `order`, `note`, `rootOnly` and, per operation, `warn`). Genesis offers it (`ProjectFeatureGuards`) to the services that show it and does not decide on it.
+- `endpoints` says which operations open an endpoint; **any one** is enough, and `open` means every member of the environment. A key is the name in `[ProtectedEndPoint("…")]`, or a route entry `METHOD /route` with the endpoint's route pattern text (for example `GET /api/data/gateway/{entity:schemaName}/{itemId}`); `ANY` stands for an endpoint that declares no method.
+- Look-up order: `{request method} /{route}`, then `ANY /{route}`, then the `[ProtectedEndPoint]` name. The first match wins. Routes and methods ignore case; names and operations do not. Unknown fields are ignored; an entry with an empty list counts as not listed.
+- Read when the application has started, then every 5 minutes (every 30 seconds until the first success). A successful read replaces the list as a whole; a read that fails, does not parse or finds no document keeps the last good copy. Do not load it through `AddKeyValueConfiguration`: that flattens keys on `:`, and operation names contain `::`.
+
+**Membership.** Read from the root collection `ProjectPeoples` (written by blocks-os): a member has a row for the user and environment with `IsCreator` or `IsInvitationConfirmed`; an owner is a member with `IsCreator`; full access is an owner, or `FeatureGrants` holding `*`. Several member rows add up. Member answers are cached for 30 seconds per process (at most 10,000, oldest dropped first; parallel cold requests share one read). "No row" and "not accepted" are never cached, so a removed action can work for up to 30 seconds more, and a person who accepts is admitted on the next request.
+
+**Decision**, for a request with a matched endpoint:
+
+1. Not covered (not a controller action and not a route under `api/`: a page shell, static files, health, discovery) → not checked.
+2. Anonymous endpoint, unauthenticated request, or not an environment session → not checked. Headers, cookies and query values never decide this.
+3. Not a member, or the session has no user id or tenant id → refused, `NotMember`.
+4. Full access → allowed.
+5. Endpoint not in the list, or no list read yet → refused, `NotListed` or `ListNotLoaded`.
+6. `open`, or the member holds any listed operation → allowed; otherwise refused, `NotGranted`.
+
+| Case | `Enforce` | `Audit` |
+|---|---|---|
+| refused, `NotGranted` | `403` `{"IsSuccess":false,"Errors":{"Message":"Forbidden: Feature_Access_Denied","RequiredAccess":"secrets::reveal"}}` (`RequiredAccess` joins the listed operations with `, `) | passes, one warning |
+| refused, other reason | `403` with the same `Message`, without `RequiredAccess` | passes, one warning |
+| `ProjectPeoples` cannot be read | `503` `{"IsSuccess":false,"Errors":{"Message":"Service_Unavailable: Member_Access_Unavailable"}}`, one error line | passes, one error line |
+
+**Using the answer in a service.** `IMemberAccess` is registered for every service, whatever the mode: `GetAsync(tenantId, userId, fresh: false)` answers `IsMember`, `IsOwner`, `IsFull`, `Operations` and `Has("secrets::reveal")`; `fresh: true` reads the row again. After the check, `HttpContext.GetMemberAccess()` returns the member's access for the request without a second read (null when the check did not apply).
+
+**Log lines** (never a token, query string, email or body):
+
+| Event id | Level | When |
+|---|---|---|
+| `8301` | Warning | refused or audited request: outcome (`Refused`/`Audited`), method, route pattern, endpoint, `Reason`, `RequiredAccess`, tenant id, user id |
+| `8302` | Information | mode and source at startup |
+| `8303` | Warning | invalid `MemberAccessMode` |
+| `8304` | Information / Warning | document found, or missing, with the exact key looked for |
+| `8305` | Warning | after the first read: each covered endpoint the document does not list, with the exact entry to add |
+| `8306` | Information | after the first read: each document entry that matches no endpoint |
+| `8307` | Error | `ProjectPeoples` could not be read |
+| `8308` | Warning | the document could not be read or parsed (last good copy kept) |
+
+**Pipeline position.** `ConfigureApiBranchMiddleware` adds the check right after the root tenant guard and before the `afterAuthorization` hook. A service that builds its own pipeline adds `app.UseMemberAccess()` after `app.UseRootTenantGuard()`.
+
+**Rollout, per service.**
+
+1. Store the service's document under `project-feature-guards:{ServiceName}` and upgrade Genesis (still `Off`).
+2. Set `MemberAccessMode=Audit` on dev. Read the startup lines (`8304`, `8305`, `8306`) and fix the document; then use the console as members with limited grants and read the `8301` warnings.
+3. Set `MemberAccessMode=Enforce` on dev, then stg, then prod. To switch back quickly, set `Audit` or `Off` and restart.
 
 ## Repository layout
 

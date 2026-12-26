@@ -62,6 +62,12 @@ public static class BlocksConstants
     public const string RootTenantGuardModeEnvironmentVariable = "RootTenantGuardMode";
 
     /// <summary>
+    /// Environment variable that sets the member access check mode of one service: <c>Off</c>, <c>Audit</c> or
+    /// <c>Enforce</c>. Missing, blank or unknown means <c>Off</c>.
+    /// </summary>
+    public const string MemberAccessModeEnvironmentVariable = "MemberAccessMode";
+
+    /// <summary>
     /// Prefix of every rate-limit Redis key: <c>ratelimit:{service}:{tenant}:{type}:{id}</c>.
     /// </summary>
     public const string RateLimitKeyPrefix = "ratelimit";

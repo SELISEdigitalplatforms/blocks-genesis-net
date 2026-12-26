@@ -166,7 +166,7 @@ MaxFailedBatches=100
 
 ## Middleware pipeline (API)
 
-`HSTS -> CORS -> Health endpoints (/ping, /health/live, /health/ready) -> Swagger (when configured) -> Routing -> TenantValidation -> GlobalExceptionHandler -> Authentication -> Authorization -> UserRateLimit -> OnboardingApiAccess -> RootTenantGuard -> Antiforgery -> Controllers`
+`HSTS -> CORS -> Health endpoints (/ping, /health/live, /health/ready) -> Swagger (when configured) -> Routing -> TenantValidation -> GlobalExceptionHandler -> Authentication -> Authorization -> UserRateLimit -> OnboardingApiAccess -> RootTenantGuard -> MemberAccess (only when `MemberAccessMode` is `Audit` or `Enforce`) -> Antiforgery -> Controllers`
 
 ## Root cross-tenant API access
 
@@ -186,6 +186,20 @@ Every console user signs in to the root tenant with every root permission, so a 
 - Rollout per service: `Audit` on dev, read the warnings, mark the console endpoints and fix machine callers, then `Enforce` on dev, stg and prod.
 
 See the repository README for the rule table and the full rollout.
+
+## Member access check for environment sessions
+
+A project owner chooses, per environment, which console menus a member may use and which actions they may take. `MemberAccessMiddleware` applies that choice to every request made with an environment session (signed `impersonated` claim true; tenant = the environment, user = the console user). It runs after the root tenant guard and can only narrow the permission check.
+
+- Setting: `MemberAccessMode` environment variable, read once at startup, case ignored. Missing, blank or `Off` (**default**): the middleware is not added and nothing is read. `Audit`: decide and log, never refuse. `Enforce`: refuse. Anything else: `Off` with one warning naming the variable.
+- Document: one per service in the root key-value store, single-value key `project-feature-guards:{ServiceName}` (`ProjectFeatureGuards`: `service`, `features`, `endpoints`). `endpoints` maps a `[ProtectedEndPoint]` name or a route entry `METHOD /route` (`ANY` for an endpoint without method) to the operations that open it; any one is enough, `open` means every member. Look-up: `{method} /{route}`, then `ANY /{route}`, then the name. Read at startup, then every 5 minutes (30 s until the first success); a failed or unparsable read keeps the last good copy.
+- Membership: root `ProjectPeoples` rows (`IsCreator`, `IsInvitationConfirmed`, `FeatureGrants`). Member = creator or confirmed; owner or `*` = full access. Cached 30 s per process (max 10,000, positive answers only).
+- Not checked: endpoints that are neither controller actions nor under `api/` (page shell, static files, health), `[AllowAnonymous]`, unauthenticated requests and non-environment sessions.
+- `Enforce`: `403` `"Forbidden: Feature_Access_Denied"` (plus `RequiredAccess` when the member holds none of the listed operations; also for unlisted endpoints, non-members, or no document read yet), `503` `"Service_Unavailable: Member_Access_Unavailable"` when `ProjectPeoples` cannot be read. `Audit` lets these through with one warning (event id `8301`) or error (`8307`). Startup lines: `8302` mode, `8304` document found or missing with the key, `8305` each unlisted endpoint with the entry to add, `8306` each entry that matches no endpoint.
+- In service code: `IMemberAccess.GetAsync(tenantId, userId, fresh)` (registered whatever the mode) and `HttpContext.GetMemberAccess()` after the check. A service with its own pipeline adds `app.UseMemberAccess()` after `app.UseRootTenantGuard()`.
+- Rollout per service: store the document, upgrade (still `Off`), `Audit` on dev and fix the document from the startup and `8301` lines, then `Enforce` on dev, stg and prod.
+
+See the repository README for the full contract.
 
 ## Rate limiting
 
