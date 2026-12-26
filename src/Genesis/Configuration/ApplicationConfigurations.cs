@@ -170,6 +170,9 @@ public static class ApplicationConfigurations
         // Root tenant guard mode (Off, Audit or Enforce; Audit when unset), resolved when the pipeline is built.
         services.AddRootTenantGuard();
 
+        // Member access check for environment sessions (Off unless MemberAccessMode says Audit or Enforce).
+        services.AddMemberAccess();
+
         // Delegated access must be registered before the message client: the client depends on
         // IDelegationGrantFactory to stamp the DelegationGrant header at send time.
         services.AddBlocksDelegation();
@@ -397,6 +400,9 @@ public static class ApplicationConfigurations
         // After the permission check, the rate limit and the onboarding list: in Audit mode the guard then logs
         // exactly the requests Enforce would newly refuse, and none that are refused anyway.
         app.UseRootTenantGuard();
+
+        // After the root tenant guard: narrows an environment session to the menus and actions its project owner chose.
+        app.UseMemberAccess();
 
         afterAuthorization?.Invoke(app);
     }
