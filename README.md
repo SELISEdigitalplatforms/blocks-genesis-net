@@ -345,7 +345,24 @@ Rejections are written directly and are not logged. `BlocksRateLimitException` t
 
 **gRPC responses.** A rejected gRPC call (`Content-Type: application/grpc*`) ends with `grpc-status: 8` (`RESOURCE_EXHAUSTED`), `grpc-message: Rate limit exceeded` and `retry-after: 30`.
 
-**Client guidance.** Honor `Retry-After`: wait 30 s before retrying a 429. Retrying during the cooldown does not extend it, but every such retry is rejected.
+**Endpoints without authorization metadata.** An endpoint that is open on purpose and checks the caller itself is not counted by the middleware. It can apply the same limit with a call, once per request, after the caller is authenticated:
+
+```csharp
+if (!await UserRateLimit.TryAcquireAsync(context, new AnonymousRateLimit(tenantId, "gateway", PermitLimit: 6000)))
+{
+    await UserRateLimit.WriteRejectionAsync(context); // or write your own 429; the headers are already set
+    return;
+}
+```
+
+- A user or client in `context.User` is counted exactly as by the middleware: same key, limit, cooldown and headers. Its count is shared with the service's other endpoints.
+- Other callers are counted only when an `AnonymousRateLimit` is given. They share one count per tenant and scope, under `ratelimit:{ServiceName}:{TenantId}:anonymous:{Scope}`, with `"anonymous"` as the name in the headers. The window is 60 s unless `WindowSeconds` says otherwise; a `PermitLimit` of 0 or less means no limit.
+- The anonymous limit has no cooldown. It uses fixed windows: over the limit, requests are refused until the window ends, `Retry-After` is the seconds left until then, and the next window starts with the full limit.
+- `TryAcquireAsync` only sets headers. It allows the request when Redis cannot answer or the limiter is not registered.
+- Do not call it on an endpoint the middleware already limits: the request would be counted twice.
+- A custom `IUserRateLimiter` must implement the overload that takes a `RateLimitRule` to support the anonymous limit; the default implementation allows every request.
+
+**Client guidance.** Honor `Retry-After`: wait that long before retrying a 429 (30 s for users and clients). Retrying during the cooldown does not extend it, but every such retry is rejected.
 
 **`HttpService` and downstream 429.** A 429 no longer counts toward `HttpService`'s circuit breaker. It is retried only when it has a `Retry-After` (seconds or HTTP-date) shorter than the time left in the request timeout; otherwise the 429 is returned to the caller at once. With Genesis's own `Retry-After: 30` and the default 30 s timeout, an internal 429 is returned without retrying. 5xx, timeout and connection-failure handling is unchanged.
 
