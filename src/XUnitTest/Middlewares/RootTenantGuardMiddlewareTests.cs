@@ -20,6 +20,7 @@ public class RootTenantGuardMiddlewareTests : IDisposable
     private const string RootTenant = "root-tenant";
     private const string OtherRootTenant = "root-tenant-2";
     private const string ProjectTenant = "project-tenant";
+    private const string GoneTenant = "deleted-tenant";
     private const string RouteTemplate = "api/Secrets/Gets/{id}";
     private const string EndpointName = "Sample.SecretsController.Gets (Sample)";
 
@@ -336,6 +337,114 @@ public class RootTenantGuardMiddlewareTests : IDisposable
         var run = await RunAsync(RootTenantGuardMode.Audit, endpoint);
 
         Assert.Contains("Audited: GET - (-)", Assert.Single(run.Logger.Entries).Message);
+    }
+
+    // ---- leaving an environment that is gone ----
+
+    [Theory]
+    [InlineData(RootTenantGuardMode.Audit)]
+    [InlineData(RootTenantGuardMode.Enforce)]
+    public async Task ExitEndpoint_SessionWhoseEnvironmentIsGone_GoesOn(RootTenantGuardMode mode)
+    {
+        SetToken(GoneTenant, RootTenant, impersonated: true);
+
+        var run = await RunAsync(mode, ApiEndpoint(new EnvironmentExitApiAttribute()));
+
+        AssertPassedSilently(run);
+    }
+
+    [Theory]
+    [InlineData(RootTenantGuardMode.Audit)]
+    [InlineData(RootTenantGuardMode.Enforce)]
+    public async Task OtherEndpoint_SessionWhoseEnvironmentIsGone_IsStillAViolation(RootTenantGuardMode mode)
+    {
+        SetToken(GoneTenant, RootTenant, impersonated: true);
+
+        var run = await RunAsync(mode, ApiEndpoint());
+
+        AssertViolation(run, mode, "TenantNotFound");
+    }
+
+    // The attribute opens nothing else: every other refusal stays on a marked endpoint.
+    [Theory]
+    [InlineData(GoneTenant, RootTenant, false, "TenantNotFound")]         // not an environment session
+    [InlineData(GoneTenant, GoneTenant, true, "TenantNotFound")]          // the root tenant is not found: it may be the database
+    [InlineData(GoneTenant, "", true, "TenantNotFound")]                  // no request tenant
+    [InlineData(GoneTenant, ProjectTenant, true, "TenantNotFound")]       // the request tenant is not root
+    [InlineData(RootTenant, RootTenant, false, "PlainRootToken")]
+    [InlineData(RootTenant, "", false, "PlainRootToken")]
+    [InlineData(RootTenant, ProjectTenant, false, "CrossTenantRootToken")]
+    [InlineData(RootTenant, ProjectTenant, true, "RequestTenantNotRoot")]
+    [InlineData(RootTenant, "", true, "RequestTenantNotRoot")]
+    [InlineData(RootTenant, GoneTenant, true, "TenantNotFound")]
+    public async Task ExitEndpoint_EveryOtherViolationStays(string tokenTenant, string requestTenant, bool impersonated, string reason)
+    {
+        SetToken(tokenTenant, requestTenant, impersonated: impersonated);
+
+        var run = await RunAsync(RootTenantGuardMode.Enforce, ApiEndpoint(new EnvironmentExitApiAttribute()));
+
+        AssertRefused(run, reason);
+    }
+
+    [Fact]
+    public async Task ExitEndpoint_RootMachineToken_IsStillRefused()
+    {
+        SetToken(RootTenant, RootTenant, userId: null, clientId: "root-admin-client");
+
+        var run = await RunAsync(RootTenantGuardMode.Enforce, ApiEndpoint(new EnvironmentExitApiAttribute()));
+
+        AssertRefused(run, "PlainRootToken");
+    }
+
+    [Theory]
+    [InlineData(GoneTenant, "TenantLookupFailed")] // the session's own tenant
+    [InlineData(RootTenant, "TenantNotFound")]     // the request's tenant
+    public async Task ExitEndpoint_LookupThatThrows_FailsClosed(string throwingTenant, string reason)
+    {
+        SetToken(GoneTenant, RootTenant, impersonated: true);
+        var tenants = CreateTenants();
+        tenants.Setup(t => t.GetTenantByID(throwingTenant)).Throws(new TimeoutException("tenant store timed out"));
+
+        var run = await RunAsync(RootTenantGuardMode.Enforce, ApiEndpoint(new EnvironmentExitApiAttribute()), tenants);
+
+        AssertRefused(run, reason);
+    }
+
+    [Theory]
+    [InlineData(RootTenant)]
+    [InlineData(ProjectTenant)]
+    public async Task ExitEndpoint_DatabaseDown_WithNothingCached_FailsClosed_WithTheRealTenantLookup(string tokenTenant)
+    {
+        SetToken(tokenTenant, RootTenant, impersonated: true);
+
+        var run = await RunAsync(RootTenantGuardMode.Enforce, ApiEndpoint(new EnvironmentExitApiAttribute()), TenantsWithDatabaseDown());
+
+        AssertRefused(run, "TenantNotFound");
+    }
+
+    [Fact]
+    public async Task ExitEndpoint_DatabaseBackBetweenTheTwoLookups_IsStillRefusedForTheSameTenant()
+    {
+        // The first lookup of the root tenant misses, the second finds it: the token's tenant is root after all.
+        SetToken(RootTenant, RootTenant, impersonated: true);
+        var tenants = CreateTenants();
+        tenants.SetupSequence(t => t.GetTenantByID(RootTenant))
+            .Returns((Blocks.Genesis.Tenant?)null)
+            .Returns(MakeTenant(RootTenant, isRootTenant: true));
+
+        var run = await RunAsync(RootTenantGuardMode.Enforce, ApiEndpoint(new EnvironmentExitApiAttribute()), tenants);
+
+        AssertRefused(run, "TenantNotFound");
+    }
+
+    [Fact]
+    public void EnvironmentExitApiAttribute_GoesOnClassesAndActions_AndIsInherited()
+    {
+        var usage = (AttributeUsageAttribute)Attribute.GetCustomAttribute(typeof(EnvironmentExitApiAttribute), typeof(AttributeUsageAttribute))!;
+
+        Assert.Equal(AttributeTargets.Class | AttributeTargets.Method, usage.ValidOn);
+        Assert.True(usage.Inherited);
+        Assert.False(usage.AllowMultiple);
     }
 
     // ---- the opt-out attribute ----

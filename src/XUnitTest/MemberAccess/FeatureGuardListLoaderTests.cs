@@ -206,6 +206,19 @@ public class FeatureGuardListLoaderTests
         Assert.Contains(unmatched, m => m.Contains("\"GET /api/c\""));
     }
 
+    // An exit endpoint is never refused, so it needs no entry; a document that still lists it is not reported either.
+    [Fact]
+    public void Compare_ExitEndpoint_NeedsNoEntryAndKeepsAnExistingOne()
+    {
+        using var loader = NewLoader();
+        var list = FeatureGuardList.Compile(GuardDocuments.With(("GET /api/session", ["open"])));
+
+        loader.Compare(list, [Ep("api/session", ["GET"], exit: true), Ep("api/leave", ["POST"], exit: true), Ep("api/other", ["GET"])]);
+
+        Assert.Contains("\"GET /api/other\"", Assert.Single(_logs.WithId(8305)).Message);
+        Assert.Empty(_logs.WithId(8306));
+    }
+
     [Fact]
     public async Task EndpointSourceThatThrows_DoesNotFailTheRead()
     {
