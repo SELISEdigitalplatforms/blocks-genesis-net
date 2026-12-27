@@ -13,7 +13,7 @@ namespace XUnitTest.MemberAccessChecks;
 /// <summary>Spec 6.2: the list document, its keys and the look-up order.</summary>
 public class FeatureGuardListTests
 {
-    internal static RouteEndpoint Ep(string route, string[]? methods = null, string? name = null, bool controller = false, bool anonymous = false, string? display = null)
+    internal static RouteEndpoint Ep(string route, string[]? methods = null, string? name = null, bool controller = false, bool anonymous = false, bool exit = false, string? display = null)
     {
         var metadata = new List<object>();
         if (methods is not null)
@@ -34,6 +34,11 @@ public class FeatureGuardListTests
         if (anonymous)
         {
             metadata.Add(new AllowAnonymousAttribute());
+        }
+
+        if (exit)
+        {
+            metadata.Add(new EnvironmentExitApiAttribute());
         }
 
         return new RouteEndpoint(_ => Task.CompletedTask, RoutePatternFactory.Parse(route), 0, new EndpointMetadataCollection(metadata), display ?? route);
@@ -145,6 +150,17 @@ public class FeatureGuardListTests
         Assert.False(MemberAccessEndpoints.IsCovered(Ep("health/ready", ["GET"])));
         Assert.False(MemberAccessEndpoints.IsCovered(Ep(".well-known/openid-configuration", ["GET"])));
         Assert.False(MemberAccessEndpoints.IsCovered(new Endpoint(_ => Task.CompletedTask, EndpointMetadataCollection.Empty, "plain")));
+    }
+
+    // Checked: covered, but not anonymous and not one of the endpoints a session needs to end itself.
+    [Fact]
+    public void Checked_LeavesOutAnonymousAndExitEndpoints()
+    {
+        Assert.True(MemberAccessEndpoints.IsChecked(Ep("api/x", ["GET"])));
+        Assert.True(MemberAccessEndpoints.IsChecked(Ep("internal/thing", ["GET"], controller: true)));
+        Assert.False(MemberAccessEndpoints.IsChecked(Ep("{*path}")));
+        Assert.False(MemberAccessEndpoints.IsChecked(Ep("api/public", ["GET"], anonymous: true)));
+        Assert.False(MemberAccessEndpoints.IsChecked(Ep("api/leave", ["POST"], exit: true)));
     }
 
     // 6.2 and 6.4: the document is readable with IKeyValueStore. MongoKeyValueStore turns the stored value to JSON and
