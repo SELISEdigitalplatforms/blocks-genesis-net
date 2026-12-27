@@ -3,12 +3,14 @@ using System.Security.Claims;
 namespace Blocks.Genesis;
 
 /// <summary>
-/// The caller a request is counted against, taken only from the authenticated token's claims.
+/// What a request is counted against: the caller from the authenticated token's claims, or the shared
+/// anonymous count of a tenant, where <paramref name="Id"/> is the <see cref="AnonymousRateLimit.Scope"/>.
 /// </summary>
 internal readonly record struct RateLimitSubject(string Type, string Id, string TenantId)
 {
     public const string UserType = "user";
     public const string ClientType = "client";
+    public const string AnonymousType = "anonymous";
 
     /// <summary>
     /// Resolves the subject from <c>user_id</c>, then <c>client_id</c>. Request headers are never read.

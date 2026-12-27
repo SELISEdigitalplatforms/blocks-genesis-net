@@ -68,7 +68,8 @@ public static class BlocksConstants
     public const string MemberAccessModeEnvironmentVariable = "MemberAccessMode";
 
     /// <summary>
-    /// Prefix of every rate-limit Redis key: <c>ratelimit:{service}:{tenant}:{type}:{id}</c>.
+    /// Prefix of every rate-limit Redis key: <c>ratelimit:{service}:{tenant}:{type}:{id}</c>,
+    /// where type is <c>user</c>, <c>client</c> or <c>anonymous</c> (id is then the scope).
     /// </summary>
     public const string RateLimitKeyPrefix = "ratelimit";
 

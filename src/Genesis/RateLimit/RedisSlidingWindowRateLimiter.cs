@@ -8,7 +8,7 @@ using StackExchange.Redis;
 namespace Blocks.Genesis;
 
 /// <summary>
-/// Sliding window counter with a cooldown, stored as one Redis hash per subject and evaluated
+/// Sliding window counter with an optional cooldown, stored as one Redis hash per subject and evaluated
 /// atomically by a Lua script. Fails open: any Redis problem allows the request.
 /// </summary>
 public sealed class RedisSlidingWindowRateLimiter : IUserRateLimiter
@@ -16,6 +16,8 @@ public sealed class RedisSlidingWindowRateLimiter : IUserRateLimiter
     /// <summary>
     /// KEYS[1] = key. ARGV = limit, windowMs, cost, cooldownMs. Time comes from Redis TIME so pod
     /// clocks never matter. Returns {allowed, remaining, resetSeconds}.
+    /// With cooldownMs 0 the previous window is not weighed in: a full window would otherwise cause refusals at the
+    /// start of the next one, after the reset time the caller was told. Such a refusal changes nothing in Redis.
     /// </summary>
     internal const string Script = """
         if redis.replicate_commands then redis.replicate_commands() end
@@ -49,8 +51,14 @@ public sealed class RedisSlidingWindowRateLimiter : IUserRateLimiter
           ws = cur
         end
         local elapsed = (now - ws) / windowMs
+        if cooldownMs == 0 then
+          pc = 0
+        end
         local estimated = pc * (1 - elapsed) + cc
         if estimated + cost > limit then
+          if cooldownMs == 0 then
+            return {0, 0, math.ceil((ws + windowMs - now) / 1000)}
+          end
           cu = now + cooldownMs
           redis.call('HSET', key, 'ws', ws, 'cc', cc, 'pc', pc, 'cu', cu)
           redis.call('PEXPIRE', key, math.max(2 * windowMs, cooldownMs) + 1000)
@@ -89,9 +97,19 @@ public sealed class RedisSlidingWindowRateLimiter : IUserRateLimiter
     }
 
     /// <inheritdoc />
-    public async Task<RateLimitDecision?> TryAcquireAsync(string key, CancellationToken cancellationToken = default)
+    public Task<RateLimitDecision?> TryAcquireAsync(string key, CancellationToken cancellationToken = default) =>
+        TryAcquireAsync(
+            key,
+            new RateLimitRule(_settings.PermitLimit, _settings.WindowSeconds, BlocksConstants.RateLimitRetryAfterSeconds),
+            cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<RateLimitDecision?> TryAcquireAsync(string key, RateLimitRule rule, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rule.PermitLimit);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rule.WindowSeconds);
+        ArgumentOutOfRangeException.ThrowIfNegative(rule.CooldownSeconds);
 
         try
         {
@@ -101,7 +119,7 @@ public sealed class RedisSlidingWindowRateLimiter : IUserRateLimiter
                         .ScriptEvaluateAsync(Script, state.Keys, state.Values)
                         .WaitAsync(token)
                         .ConfigureAwait(false),
-                new ScriptCall(_cacheClient.CacheDatabase(), [new RedisKey(key)], BuildArguments(_settings.PermitLimit)),
+                new ScriptCall(_cacheClient.CacheDatabase(), [new RedisKey(key)], BuildArguments(rule)),
                 cancellationToken).ConfigureAwait(false);
 
             return ParseResult(result);
@@ -120,12 +138,12 @@ public sealed class RedisSlidingWindowRateLimiter : IUserRateLimiter
     /// <summary>
     /// The ARGV the script receives. There is deliberately no time argument (C12).
     /// </summary>
-    internal static RedisValue[] BuildArguments(int permitLimit) =>
+    internal static RedisValue[] BuildArguments(RateLimitRule rule) =>
     [
-        permitLimit,
-        BlocksConstants.RateLimitWindowSeconds * 1000,
+        rule.PermitLimit,
+        rule.WindowSeconds * 1000L,
         Cost,
-        BlocksConstants.RateLimitRetryAfterSeconds * 1000
+        rule.CooldownSeconds * 1000L
     ];
 
     internal static RateLimitDecision? ParseResult(RedisResult? result)

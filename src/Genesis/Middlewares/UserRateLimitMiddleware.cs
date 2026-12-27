@@ -1,10 +1,6 @@
 using System.Globalization;
-using System.Text;
-using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.DependencyInjection;
 
 namespace Blocks.Genesis;
 
@@ -15,7 +11,8 @@ namespace Blocks.Genesis;
 /// </summary>
 /// <remarks>
 /// Registered by <see cref="ApplicationConfigurations.ConfigureApiBranchMiddleware"/> right after
-/// <c>UseAuthorization()</c>. Rejections are written directly (no exception, no log entry).
+/// <c>UseAuthorization()</c>. The counting and the refusal are <see cref="UserRateLimit"/>, which an endpoint
+/// without authorization metadata can call itself. Rejections are written directly (no exception, no log entry).
 /// </remarks>
 public sealed class UserRateLimitMiddleware
 {
@@ -37,43 +34,14 @@ public sealed class UserRateLimitMiddleware
     {
         ArgumentNullException.ThrowIfNull(context);
 
-        if (!IsLimitedEndpoint(context.GetEndpoint()) ||
-            !RateLimitSubject.TryResolve(context.User, out var subject))
+        if (IsLimitedEndpoint(context.GetEndpoint()) &&
+            !await UserRateLimit.TryAcquireAsync(context).ConfigureAwait(false))
         {
-            await _next(context).ConfigureAwait(false);
+            await UserRateLimit.WriteRejectionAsync(context).ConfigureAwait(false);
             return;
         }
 
-        var limiter = context.RequestServices.GetService<IUserRateLimiter>();
-        var settings = context.RequestServices.GetService<UserRateLimitSettings>();
-        if (limiter is null || settings is null)
-        {
-            await _next(context).ConfigureAwait(false);
-            return;
-        }
-
-        var decision = await limiter
-            .TryAcquireAsync(subject.BuildKey(settings.ServiceName), context.RequestAborted)
-            .ConfigureAwait(false);
-
-        if (decision is null)
-        {
-            // Fail open without headers: the limiter could not decide.
-            await _next(context).ConfigureAwait(false);
-            return;
-        }
-
-        var policy = FormatPolicy(subject.Type, settings.PermitLimit, settings.WindowSeconds);
-
-        if (decision.Value.Allowed)
-        {
-            context.Response.Headers[RateLimitPolicyHeader] = policy;
-            context.Response.Headers[RateLimitHeader] = FormatRateLimit(subject.Type, decision.Value.Remaining, decision.Value.ResetSeconds);
-            await _next(context).ConfigureAwait(false);
-            return;
-        }
-
-        await WriteRejectionAsync(context, subject.Type, policy, decision.Value.ResetSeconds).ConfigureAwait(false);
+        await _next(context).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -99,50 +67,4 @@ public sealed class UserRateLimitMiddleware
 
     internal static bool IsGrpcRequest(HttpRequest request) =>
         request.ContentType?.StartsWith(GrpcContentType, StringComparison.OrdinalIgnoreCase) == true;
-
-    private static async Task WriteRejectionAsync(HttpContext context, string subjectType, string policy, int resetSeconds)
-    {
-        var retryAfter = BlocksConstants.RateLimitRetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
-        var response = context.Response;
-
-        response.Headers[RateLimitPolicyHeader] = policy;
-        response.Headers[RateLimitHeader] = FormatRateLimit(subjectType, 0, resetSeconds);
-
-        if (IsGrpcRequest(context.Request))
-        {
-            response.StatusCode = StatusCodes.Status200OK;
-            response.ContentType = GrpcContentType;
-
-            if (response.SupportsTrailers())
-            {
-                response.AppendTrailer("grpc-status", GrpcResourceExhausted);
-                response.AppendTrailer("grpc-message", GrpcRejectionMessage);
-                response.AppendTrailer("retry-after", retryAfter);
-            }
-            else
-            {
-                // Trailers-only form: gRPC clients read the status from the headers.
-                response.Headers["grpc-status"] = GrpcResourceExhausted;
-                response.Headers["grpc-message"] = GrpcRejectionMessage;
-                response.Headers["retry-after"] = retryAfter;
-            }
-
-            return;
-        }
-
-        response.StatusCode = StatusCodes.Status429TooManyRequests;
-        response.ContentType = "application/problem+json";
-        response.Headers.RetryAfter = retryAfter;
-
-        var problem = new ProblemDetails
-        {
-            Type = "https://httpstatuses.com/429",
-            Title = RejectionTitle,
-            Status = StatusCodes.Status429TooManyRequests,
-            Detail = string.Create(CultureInfo.InvariantCulture, $"Rate limit exceeded. Retry after {BlocksConstants.RateLimitRetryAfterSeconds} seconds."),
-            Instance = context.TraceIdentifier
-        };
-
-        await response.WriteAsync(JsonSerializer.Serialize(problem), Encoding.UTF8, context.RequestAborted).ConfigureAwait(false);
-    }
 }
