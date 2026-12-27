@@ -29,6 +29,11 @@ namespace Blocks.Genesis;
 /// callers, unauthenticated requests and endpoints marked <see cref="RootConsoleApiAttribute"/> are skipped.
 /// </para>
 /// <para>
+/// One exception, for an endpoint marked <see cref="EnvironmentExitApiAttribute"/>: an impersonation whose environment
+/// is not found goes on when the request's tenant is found and is the root tenant. The environment was deleted while the
+/// person was inside, and they must still be able to leave it.
+/// </para>
+/// <para>
 /// <see cref="RootTenantGuardSettings.Mode"/> decides what a refusal does: <see cref="RootTenantGuardMode.Audit"/>
 /// (the default) logs one warning and lets the request through, <see cref="RootTenantGuardMode.Enforce"/> answers
 /// <c>403</c>, and <see cref="RootTenantGuardMode.Off"/> does nothing.
@@ -74,7 +79,9 @@ public class RootTenantGuardMiddleware
         // The same context the data layer reads, so the guard decides on the tenant the request acts on.
         BlocksHttpContextAccessor.EnsureInitialized(context);
         var blocksContext = BlocksContext.GetContext();
-        if (blocksContext is not { IsAuthenticated: true } || FindViolation(blocksContext) is not { } violation)
+        if (blocksContext is not { IsAuthenticated: true }
+            || FindViolation(blocksContext) is not { } violation
+            || IsExitFromMissingEnvironment(endpoint, blocksContext, violation))
         {
             await _next(context).ConfigureAwait(false);
             return;
@@ -95,6 +102,15 @@ public class RootTenantGuardMiddleware
     private static bool IsSkipped(Endpoint endpoint) =>
         endpoint.Metadata.GetMetadata<IAllowAnonymous>() is not null ||
         endpoint.Metadata.GetMetadata<RootConsoleApiAttribute>() is not null;
+
+    // The token's tenant was not found. That fails closed because it could be the root tenant while the database is down.
+    // Here it cannot be: the root tenant itself is found, and it is not the token's tenant.
+    private bool IsExitFromMissingEnvironment(Endpoint endpoint, BlocksContext blocksContext, RootTenantGuardViolation violation) =>
+        violation == RootTenantGuardViolation.TenantNotFound &&
+        blocksContext.Impersonated &&
+        endpoint.Metadata.GetMetadata<EnvironmentExitApiAttribute>() is not null &&
+        !string.Equals(blocksContext.OriginalTenantId, blocksContext.TenantId, StringComparison.Ordinal) &&
+        LookUp(blocksContext.OriginalTenantId) == TenantKind.Root;
 
     /// <summary>Null when the request may go on; otherwise why it would be refused.</summary>
     internal RootTenantGuardViolation? FindViolation(BlocksContext blocksContext)

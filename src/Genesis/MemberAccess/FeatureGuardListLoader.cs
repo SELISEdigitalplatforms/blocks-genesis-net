@@ -1,4 +1,3 @@
-using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -137,12 +136,12 @@ internal sealed class FeatureGuardListLoader : IDisposable
         }
     }
 
-    /// <summary>Logs each covered endpoint the list does not open, and each list entry that matches no endpoint.</summary>
+    /// <summary>Logs each checked endpoint the list does not open, and each list entry that matches no endpoint.</summary>
     internal void Compare(FeatureGuardList list, IReadOnlyList<Endpoint> endpoints)
     {
         foreach (var endpoint in endpoints)
         {
-            if (!MemberAccessEndpoints.IsCovered(endpoint) || endpoint.Metadata.GetMetadata<IAllowAnonymous>() is not null)
+            if (!MemberAccessEndpoints.IsChecked(endpoint))
             {
                 continue;
             }

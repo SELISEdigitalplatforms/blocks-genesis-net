@@ -1,4 +1,3 @@
-using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Logging;
@@ -16,7 +15,8 @@ namespace Blocks.Genesis;
 /// For a request with a matched endpoint, in this order:
 /// <list type="number">
 ///   <item>not covered (not a controller action and not under <c>api/</c>: a page shell, static files, health): next;</item>
-///   <item>anonymous endpoint, unauthenticated request, or not an environment session: next;</item>
+///   <item>anonymous endpoint, endpoint marked <see cref="EnvironmentExitApiAttribute"/> (a removed member must still be
+///   able to leave and sign out), unauthenticated request, or not an environment session: next;</item>
 ///   <item>no accepted membership row, or no user id or tenant id: refused, <c>NotMember</c>;</item>
 ///   <item>full access (owner, or <c>*</c>): next;</item>
 ///   <item>endpoint not in the list, or no list read yet: refused, <c>NotListed</c> or <c>ListNotLoaded</c>;</item>
@@ -66,7 +66,7 @@ internal sealed class MemberAccessMiddleware
         ArgumentNullException.ThrowIfNull(context);
 
         var endpoint = context.GetEndpoint();
-        if (endpoint is null || !MemberAccessEndpoints.IsCovered(endpoint) || endpoint.Metadata.GetMetadata<IAllowAnonymous>() is not null)
+        if (endpoint is null || !MemberAccessEndpoints.IsChecked(endpoint))
         {
             await _next(context).ConfigureAwait(false);
             return;
