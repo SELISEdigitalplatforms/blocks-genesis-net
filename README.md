@@ -345,6 +345,21 @@ Rejections are written directly and are not logged. `BlocksRateLimitException` t
 
 **gRPC responses.** A rejected gRPC call (`Content-Type: application/grpc*`) ends with `grpc-status: 8` (`RESOURCE_EXHAUSTED`), `grpc-message: Rate limit exceeded` and `retry-after: 30`.
 
+**Endpoints without authorization metadata.** An endpoint that is open on purpose and checks the caller itself is not counted by the middleware. It can apply the same limit with a call, after the caller is authenticated:
+
+```csharp
+if (!await UserRateLimit.TryAcquireAsync(context))
+{
+    await UserRateLimit.WriteRejectionAsync(context); // or write your own 429; the headers are already set
+    return;
+}
+```
+
+- The user or client in `context.User` is counted exactly as by the middleware: same key, limit, cooldown and headers. The count is shared with the service's other endpoints, so going over it blocks the caller on all of them.
+- A caller with no user or client is allowed and not counted. Limit those before the service, for example at the ingress or a WAF.
+- A request is counted once, however often the method is called and also when the middleware already counted it.
+- `TryAcquireAsync` only sets headers. It allows the request when Redis cannot answer or the limiter is not registered.
+
 **Client guidance.** Honor `Retry-After`: wait 30 s before retrying a 429. Retrying during the cooldown does not extend it, but every such retry is rejected.
 
 **`HttpService` and downstream 429.** A 429 no longer counts toward `HttpService`'s circuit breaker. It is retried only when it has a `Retry-After` (seconds or HTTP-date) shorter than the time left in the request timeout; otherwise the 429 is returned to the caller at once. With Genesis's own `Retry-After: 30` and the default 30 s timeout, an internal 429 is returned without retrying. 5xx, timeout and connection-failure handling is unchanged.
