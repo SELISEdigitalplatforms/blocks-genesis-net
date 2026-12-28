@@ -8,31 +8,21 @@ using Microsoft.Extensions.DependencyInjection;
 namespace Blocks.Genesis;
 
 /// <summary>
-/// Limit for callers with no user or client. All of them share one count per
-/// <paramref name="TenantId"/> and <paramref name="Scope"/>.
-/// </summary>
-/// <param name="TenantId">Tenant the request is for, resolved by the caller.</param>
-/// <param name="Scope">Name of the limited area, for example <c>gateway</c>.</param>
-/// <param name="PermitLimit">Requests allowed per window. 0 or less means no limit.</param>
-/// <param name="WindowSeconds">Window length in seconds.</param>
-public sealed record AnonymousRateLimit(string TenantId, string Scope, int PermitLimit, int WindowSeconds = 60);
-
-/// <summary>
 /// The per-subject rate limit as a call, for endpoints <see cref="UserRateLimitMiddleware"/> does not count
 /// because they have no authorization metadata and check the caller themselves.
 /// </summary>
 /// <remarks>
-/// Call <see cref="TryAcquireAsync"/> once per request, after the caller is authenticated. An endpoint the
-/// middleware already limits must not call it: the request would be counted twice.
+/// Call <see cref="TryAcquireAsync"/> after the caller is authenticated. A request is counted once, however often
+/// this is called and also when the middleware already counted it.
 /// </remarks>
 public static class UserRateLimit
 {
-    private static readonly object RetryAfterItemKey = new();
+    private static readonly object AllowedItemKey = new();
 
     /// <summary>
     /// Counts this request against the caller in <see cref="HttpContext.User"/> (<c>user_id</c>, then
-    /// <c>client_id</c>), with the same key, limit and cooldown as the middleware. Without such a caller it counts
-    /// against <paramref name="anonymous"/> when given, and otherwise allows the request without counting it.
+    /// <c>client_id</c>), with the same key, limit and cooldown as the middleware. A request without such a caller
+    /// is allowed and not counted.
     /// </summary>
     /// <remarks>
     /// Sets <c>RateLimit-Policy</c> and <c>RateLimit</c> when a decision was made, and <c>Retry-After</c> when the
@@ -41,19 +31,19 @@ public static class UserRateLimit
     /// </remarks>
     /// <returns>True when the request may run.</returns>
     /// <exception cref="OperationCanceledException">The client ended the request during the check.</exception>
-    public static async Task<bool> TryAcquireAsync(HttpContext context, AnonymousRateLimit? anonymous = null)
+    public static async Task<bool> TryAcquireAsync(HttpContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
 
-        var isKnownCaller = RateLimitSubject.TryResolve(context.User, out var subject);
-        if (!isKnownCaller)
+        if (context.Items.TryGetValue(AllowedItemKey, out var earlier) && earlier is bool allowedEarlier)
         {
-            if (anonymous is null || anonymous.PermitLimit <= 0)
-            {
-                return true;
-            }
+            return allowedEarlier;
+        }
 
-            subject = new RateLimitSubject(RateLimitSubject.AnonymousType, anonymous.Scope, anonymous.TenantId);
+        // Not remembered: the endpoint may authenticate the caller later and ask again.
+        if (!RateLimitSubject.TryResolve(context.User, out var subject))
+        {
+            return true;
         }
 
         var limiter = context.RequestServices?.GetService<IUserRateLimiter>();
@@ -63,38 +53,29 @@ public static class UserRateLimit
             return true;
         }
 
-        var key = subject.BuildKey(settings.ServiceName);
-        var rule = isKnownCaller
-            ? new RateLimitRule(settings.PermitLimit, settings.WindowSeconds, BlocksConstants.RateLimitRetryAfterSeconds)
-            : new RateLimitRule(anonymous!.PermitLimit, anonymous.WindowSeconds, CooldownSeconds: 0);
+        var outcome = await limiter
+            .TryAcquireAsync(subject.BuildKey(settings.ServiceName), context.RequestAborted)
+            .ConfigureAwait(false);
 
-        var outcome = isKnownCaller
-            ? await limiter.TryAcquireAsync(key, context.RequestAborted).ConfigureAwait(false)
-            : await limiter.TryAcquireAsync(key, rule, context.RequestAborted).ConfigureAwait(false);
+        // Null is fail open. It is remembered too: a check that timed out may still have been counted.
+        context.Items[AllowedItemKey] = outcome?.Allowed ?? true;
 
         if (outcome is not { } decision)
         {
-            // Fail open without headers: the limiter could not decide.
             return true;
-        }
-
-        var retryAfterSeconds = rule.CooldownSeconds > 0 ? rule.CooldownSeconds : Math.Max(1, decision.ResetSeconds);
-        if (!decision.Allowed)
-        {
-            context.Items[RetryAfterItemKey] = retryAfterSeconds;
         }
 
         if (!context.Response.HasStarted)
         {
             var headers = context.Response.Headers;
             headers[UserRateLimitMiddleware.RateLimitPolicyHeader] =
-                UserRateLimitMiddleware.FormatPolicy(subject.Type, rule.PermitLimit, rule.WindowSeconds);
+                UserRateLimitMiddleware.FormatPolicy(subject.Type, settings.PermitLimit, settings.WindowSeconds);
             headers[UserRateLimitMiddleware.RateLimitHeader] = UserRateLimitMiddleware.FormatRateLimit(
                 subject.Type, decision.Allowed ? decision.Remaining : 0, decision.ResetSeconds);
 
             if (!decision.Allowed)
             {
-                headers.RetryAfter = retryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+                headers.RetryAfter = RetryAfter;
             }
         }
 
@@ -103,16 +84,12 @@ public static class UserRateLimit
 
     /// <summary>
     /// Writes the standard refusal: 429 with a Problem Details body, or <c>RESOURCE_EXHAUSTED</c> for a gRPC call.
-    /// Call it after <see cref="TryAcquireAsync"/> returned false, which sets the rate-limit headers and the time to wait.
+    /// Call it after <see cref="TryAcquireAsync"/> returned false, which sets the rate-limit headers.
     /// </summary>
     public static async Task WriteRejectionAsync(HttpContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
 
-        var retryAfterSeconds = context.Items.TryGetValue(RetryAfterItemKey, out var stored) && stored is int seconds
-            ? seconds
-            : BlocksConstants.RateLimitRetryAfterSeconds;
-        var retryAfter = retryAfterSeconds.ToString(CultureInfo.InvariantCulture);
         var response = context.Response;
 
         if (UserRateLimitMiddleware.IsGrpcRequest(context.Request))
@@ -126,14 +103,14 @@ public static class UserRateLimit
                 response.Headers.Remove("Retry-After");
                 response.AppendTrailer("grpc-status", UserRateLimitMiddleware.GrpcResourceExhausted);
                 response.AppendTrailer("grpc-message", UserRateLimitMiddleware.GrpcRejectionMessage);
-                response.AppendTrailer("retry-after", retryAfter);
+                response.AppendTrailer("retry-after", RetryAfter);
             }
             else
             {
                 // Trailers-only form: gRPC clients read the status from the headers.
                 response.Headers["grpc-status"] = UserRateLimitMiddleware.GrpcResourceExhausted;
                 response.Headers["grpc-message"] = UserRateLimitMiddleware.GrpcRejectionMessage;
-                response.Headers["retry-after"] = retryAfter;
+                response.Headers["retry-after"] = RetryAfter;
             }
 
             return;
@@ -141,17 +118,19 @@ public static class UserRateLimit
 
         response.StatusCode = StatusCodes.Status429TooManyRequests;
         response.ContentType = "application/problem+json";
-        response.Headers.RetryAfter = retryAfter;
+        response.Headers.RetryAfter = RetryAfter;
 
         var problem = new ProblemDetails
         {
             Type = "https://httpstatuses.com/429",
             Title = UserRateLimitMiddleware.RejectionTitle,
             Status = StatusCodes.Status429TooManyRequests,
-            Detail = string.Create(CultureInfo.InvariantCulture, $"Rate limit exceeded. Retry after {retryAfterSeconds} seconds."),
+            Detail = $"Rate limit exceeded. Retry after {RetryAfter} seconds.",
             Instance = context.TraceIdentifier
         };
 
         await response.WriteAsync(JsonSerializer.Serialize(problem), Encoding.UTF8, context.RequestAborted).ConfigureAwait(false);
     }
+
+    private static string RetryAfter => BlocksConstants.RateLimitRetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
 }

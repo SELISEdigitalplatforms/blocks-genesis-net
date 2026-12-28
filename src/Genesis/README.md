@@ -210,7 +210,7 @@ Authorized and protected endpoints are rate limited per service and per authenti
 - Going over the limit blocks the subject for 30 s: `429`, `Retry-After: 30`, Problem Details body `"title":"Rate Limit Exceeded"`. Clients should wait for `Retry-After` before retrying.
 - Allowed responses carry `RateLimit-Policy: "user";q=<limit>;w=1` and `RateLimit: "user";r=<remaining>;t=<reset>`.
 - If Redis is slow (over 50 ms) or down, requests are allowed.
-- An endpoint without authorization metadata that checks the caller itself can apply the same limit with `UserRateLimit.TryAcquireAsync(context, anonymous)` and `UserRateLimit.WriteRejectionAsync(context)`. The optional `AnonymousRateLimit(tenantId, scope, permitLimit, windowSeconds = 60)` limits callers with no user or client: one shared count per tenant and scope, no cooldown, `Retry-After` is the time until the window ends. Call it once per request, and not on endpoints the middleware already limits.
+- An endpoint without authorization metadata that checks the caller itself can apply the same limit with `UserRateLimit.TryAcquireAsync(context)` and `UserRateLimit.WriteRejectionAsync(context)`. A request is counted once, also when the middleware already counted it. Callers with no user or client are not counted.
 - `HttpService` no longer opens its circuit breaker on a downstream 429; it retries a 429 only when `Retry-After` fits in the request timeout.
 
 See the repository README for the full contract.
