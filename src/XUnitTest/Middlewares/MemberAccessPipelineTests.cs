@@ -45,6 +45,10 @@ public class MemberAccessPipelineTests
     private const string PlainProjectToken = "tenant_id=t-prod;user_id=u1";
     private const string ProjectClientToken = "tenant_id=t-prod;client_id=project-client";
     private const string PlainRootToken = "tenant_id=root-tenant;user_id=console-user";
+    private const string RemovedSession = "tenant_id=t-prod;user_id=removed;impersonated=true";
+    private const string DeletedEnvironmentSession = "tenant_id=t-deleted;user_id=u1;impersonated=true";
+    private const string PlainDeletedTenantToken = "tenant_id=t-deleted;user_id=u1";
+    private const string RootClientToken = "tenant_id=root-tenant;client_id=root-client";
     private const string RootSessionNonMember = "tenant_id=root-tenant;user_id=nobody;impersonated=true";
 
     // Example 1 and H2.
@@ -281,6 +285,96 @@ public class MemberAccessPipelineTests
         Assert.Contains("Reason=NotMember RequiredAccess=- TenantId=root-tenant UserId=nobody", Assert.Single(host.Refusals()));
     }
 
+    // ---- leaving an environment the session has lost: both checks on, the request tenant is root as the console sends it ----
+
+    // Removed from the environment while inside it: who am I and leave work, everything else stays refused.
+    [Fact]
+    public async Task Enforce_RemovedMember_CanOnlyReachTheExitEndpoints()
+    {
+        await using var host = await MemberHost.StartAsync("Enforce", rootGuardMode: "Enforce");
+
+        Assert.Equal(HttpStatusCode.OK, (await host.GetAsync("/api/ma-test/session", RemovedSession, RootTenant)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await host.SendAsync(HttpMethod.Post, "/api/ma-test/leave", RemovedSession, blocksKey: RootTenant)).StatusCode);
+        Assert.Empty(host.Refusals());
+        Assert.Equal(0, host.Reader.Reads);
+
+        foreach (var path in new[] { "/api/ma-test/me", "/api/ma-test/secrets", "/api/ma-test/unlisted" })
+        {
+            var response = await host.GetAsync(path, RemovedSession, RootTenant);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            Assert.Equal("Forbidden: Feature_Access_Denied", (await ErrorsOf(response))["Message"]);
+        }
+
+        Assert.All(host.Refusals(), line => Assert.Contains("Reason=NotMember", line));
+    }
+
+    // The environment was deleted while the person was inside it.
+    [Theory]
+    [InlineData("Enforce")]
+    [InlineData("Audit")]
+    [InlineData("Off")] // the root tenant guard alone already refused it
+    public async Task DeletedEnvironment_CanOnlyReachTheExitEndpoints(string memberMode)
+    {
+        await using var host = await MemberHost.StartAsync(memberMode, rootGuardMode: "Enforce");
+
+        Assert.Equal(HttpStatusCode.OK, (await host.GetAsync("/api/ma-test/session", DeletedEnvironmentSession, RootTenant)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await host.SendAsync(HttpMethod.Post, "/api/ma-test/leave", DeletedEnvironmentSession, blocksKey: RootTenant)).StatusCode);
+        Assert.Empty(host.Logs.WithId(8201));
+
+        foreach (var path in new[] { "/api/ma-test/me", "/api/ma-test/secrets", "/api/ma-test/unlisted" })
+        {
+            var response = await host.GetAsync(path, DeletedEnvironmentSession, RootTenant);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            Assert.Contains("Root_Tenant_Token_Not_Allowed", await response.Content.ReadAsStringAsync());
+        }
+
+        Assert.Empty(host.Refusals());
+    }
+
+    // [EnvironmentExitApi] alone does not open the endpoint to anyone who is not in an environment session.
+    [Theory]
+    [InlineData(PlainRootToken)]
+    [InlineData(RootClientToken)]
+    [InlineData(PlainDeletedTenantToken)]
+    public async Task Enforce_ExitEndpoint_StaysClosedToRootAndUnknownTokens(string identity)
+    {
+        await using var host = await MemberHost.StartAsync("Enforce", rootGuardMode: "Enforce");
+
+        var response = await host.SendAsync(HttpMethod.Post, "/api/ma-test/leave", identity, blocksKey: RootTenant);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Contains("Root_Tenant_Token_Not_Allowed", await response.Content.ReadAsStringAsync());
+        Assert.False(host.EndpointRan);
+    }
+
+    // With both attributes the console's own token gets in as before, and so does a lost session.
+    [Fact]
+    public async Task Enforce_EndpointWithBothAttributes_ServesConsoleTokenAndSessions()
+    {
+        await using var host = await MemberHost.StartAsync("Enforce", rootGuardMode: "Enforce");
+
+        foreach (var identity in new[] { PlainRootToken, U1Session, OwnerSession, RemovedSession, DeletedEnvironmentSession })
+        {
+            Assert.Equal(HttpStatusCode.OK, (await host.GetAsync("/api/ma-test/session", identity, RootTenant)).StatusCode);
+        }
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await host.GetAsync("/api/ma-test/session", identity: null, RootTenant)).StatusCode);
+    }
+
+    // Leaving works too when the membership cannot be read and when no list has been read yet.
+    [Fact]
+    public async Task Enforce_ExitEndpoint_WorksWithoutMembershipAndWithoutList()
+    {
+        await using var host = await MemberHost.StartAsync("Enforce", document: null, rootGuardMode: "Enforce");
+        host.Reader.Failure = new TimeoutException("database unreachable");
+
+        var response = await host.SendAsync(HttpMethod.Post, "/api/ma-test/leave", U1Session, blocksKey: RootTenant);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Empty(host.Logs.WithId(8307));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await host.GetAsync("/api/ma-test/me", U1Session, RootTenant)).StatusCode);
+    }
+
     // C6: the membership read fails: 503 in Enforce, passes in Audit, one error line, nothing cached.
     [Theory]
     [InlineData("Enforce", HttpStatusCode.ServiceUnavailable)]
@@ -361,6 +455,7 @@ public class MemberAccessPipelineTests
         var notListed = host.Logs.WithId(8305).Select(e => e.Message).ToList();
         Assert.Contains(notListed, m => m.Contains("\"GET /api/ma-test/unlisted\""));
         Assert.DoesNotContain(notListed, m => m.Contains("public", StringComparison.Ordinal));
+        Assert.DoesNotContain(notListed, m => m.Contains("ma-test/leave", StringComparison.Ordinal));
         Assert.DoesNotContain(notListed, m => m.Contains("{*path}", StringComparison.Ordinal));
     }
 
@@ -642,6 +737,15 @@ public sealed class MemberAccessTestController(EndpointProbe probe) : Controller
     [HttpGet("public")]
     [AllowAnonymous]
     public IActionResult Public() => Ran("public");
+
+    [HttpGet("session")]
+    [RootConsoleApi]
+    [EnvironmentExitApi]
+    public IActionResult Session() => Ran("session");
+
+    [HttpPost("leave")]
+    [EnvironmentExitApi]
+    public IActionResult Leave() => Ran("left");
 
     [HttpGet("whoami")]
     public IActionResult WhoAmI()

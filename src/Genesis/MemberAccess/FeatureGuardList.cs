@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Routing;
@@ -127,6 +128,14 @@ internal static class MemberAccessEndpoints
     public static bool IsCovered(Endpoint endpoint) =>
         endpoint.Metadata.GetMetadata<ControllerActionDescriptor>() is not null ||
         RouteText(endpoint)?.StartsWith("api/", StringComparison.OrdinalIgnoreCase) == true;
+
+    /// <summary>
+    /// Checked for environment sessions: covered, not anonymous, and not marked <see cref="EnvironmentExitApiAttribute"/>.
+    /// </summary>
+    public static bool IsChecked(Endpoint endpoint) =>
+        IsCovered(endpoint) &&
+        endpoint.Metadata.GetMetadata<IAllowAnonymous>() is null &&
+        endpoint.Metadata.GetMetadata<EnvironmentExitApiAttribute>() is null;
 
     /// <summary>The route pattern text without leading slashes, or null.</summary>
     public static string? RouteText(Endpoint endpoint) =>

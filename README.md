@@ -244,7 +244,7 @@ All types below live in the `Blocks.Genesis` namespace.
 |---|---|
 | Bootstrap | `ApplicationConfigurations` (`ConfigureLogAndSecretsAsync`, `ResolveVaultType`, `ConfigureKestrel`, `ConfigureApiEnv`, `ConfigureWorkerEnv`, `ConfigureServices`, `ConfigureApi`, `ConfigureWorker`, `ConfigureMiddleware`, `ConfigureMicroserviceMiddleware`, `ConfigureApiBranchMiddleware`) |
 | Request context | `BlocksContext` (tenant, user, roles, permissions of the current request), `TokenHelper` |
-| Authorization | `ProtectedEndPointAttribute` (resource-based access check), `SecretEndPointAttribute` (HMAC shared-secret check via the `Secret` header), `RootConsoleApiAttribute` (lets a root tenant token without impersonation call the endpoint; see [Root tenant guard](#root-tenant-guard)) |
+| Authorization | `ProtectedEndPointAttribute` (resource-based access check), `SecretEndPointAttribute` (HMAC shared-secret check via the `Secret` header), `RootConsoleApiAttribute` (lets a root tenant token without impersonation call the endpoint; see [Root tenant guard](#root-tenant-guard)), `EnvironmentExitApiAttribute` (keeps the endpoint reachable for an environment session whose environment or membership is gone; same section) |
 | Messaging | `IMessageClient`, `IConsumer<T>`, `ConsumerMessage<T>`, `MessageConfiguration`, `AzureServiceBusConfiguration`, `RabbitMqConfiguration`, `ConsumerSubscription`, `RoutingTable` |
 | Data | `IDbContextProvider` (MongoDB collections per tenant), `ICacheClient` (Redis strings, hashes, pub/sub) |
 | Tenancy | `ITenants`, `Tenant`, `TenantValidationMiddleware` |
@@ -382,7 +382,7 @@ if (!await UserRateLimit.TryAcquireAsync(context, new AnonymousRateLimit(tenantI
 | the tenant lookup throws | | | refused (fail closed) | `TenantLookupFailed` |
 | the tenant lookup finds no tenant | | | refused (fail closed) | `TenantNotFound` |
 
-A signed-in token always belongs to a tenant that exists, and the tenant lookup answers "not found", not an error, when its database cannot be read and the tenant is not cached (a pod that has just started while the database is down). So a tenant it does not find counts as a refusal too; a disabled or deleted tenant's token is refused the same way. Never checked: requests that match no endpoint, endpoints with `[AllowAnonymous]`, unauthenticated requests, and endpoints marked `[RootConsoleApi]`.
+A signed-in token always belongs to a tenant that exists, and the tenant lookup answers "not found", not an error, when its database cannot be read and the tenant is not cached (a pod that has just started while the database is down). So a tenant it does not find counts as a refusal too; a disabled or deleted tenant's token is refused the same way, except on endpoints marked `[EnvironmentExitApi]` (below). Never checked: requests that match no endpoint, endpoints with `[AllowAnonymous]`, unauthenticated requests, and endpoints marked `[RootConsoleApi]`.
 
 **Modes.** "Refused" above depends on the service's `RootTenantGuardMode` environment variable (including `.env`), read once at startup:
 
@@ -403,6 +403,15 @@ Root tenant guard Audited: GET api/Secrets/Gets (Identifier.Api.SecretsControlle
 `Audited` becomes `Refused` in `Enforce`. The route is the endpoint's route template, not the request path. `SubjectType` is `user` (`user_id`) or `client` (`client_id` of a machine token). Tokens, headers, query strings and bodies are never logged.
 
 **Marking console endpoints.** An endpoint the console calls on purpose with its own sign-in (for example listing the caller's projects) gets `[RootConsoleApi]`: on the action, or on the controller when every action of it is such an endpoint (the attribute is inherited by derived controllers). A minimal API uses `.WithMetadata(new RootConsoleApiAttribute())`. Use it sparingly: such an endpoint must check itself what the caller may do, for example by scoping the data to `BlocksContext.UserId`, because every console user holds every root permission and `[ProtectedEndPoint]` alone does not keep one console user away from another's data.
+
+**Leaving an environment that is gone.** A console user can be inside an environment when it is deleted, or when they are removed from it. Mark the endpoints such a session needs to end itself (who am I, the session's status, leave the environment, sign out) with `[EnvironmentExitApi]`, on the action or the controller. It works for environment sessions (`impersonated` claim) only:
+
+| The session's environment | Check | On a marked endpoint |
+|---|---|---|
+| is not found (deleted or disabled) | this guard | goes on when the request tenant is found and is root; every other row of the table above is unchanged |
+| no longer has the person as a member | member access check (next section) | is not checked |
+
+The attribute does not let a console user's own root token or a machine token in: an endpoint the console also calls outside an environment needs `[RootConsoleApi]` too. A marked endpoint must not read or change the environment's data, because nobody has checked that the caller still belongs to it.
 
 **Machine tokens.** A `client_credentials` token of the root tenant is refused like a console token. A caller that uses one on another service, such as blocks-agents' root admin token, has to move to the project's own credential or an impersonation, or the endpoint it calls has to be marked `[RootConsoleApi]`.
 
@@ -463,7 +472,7 @@ Root tenant guard Audited: GET api/Secrets/Gets (Identifier.Api.SecretsControlle
 **Decision**, for a request with a matched endpoint:
 
 1. Not covered (not a controller action and not a route under `api/`: a page shell, static files, health, discovery) → not checked.
-2. Anonymous endpoint, unauthenticated request, or not an environment session → not checked. Headers, cookies and query values never decide this.
+2. Anonymous endpoint, endpoint marked `[EnvironmentExitApi]` (see the root tenant guard: a removed member must still be able to leave and sign out), unauthenticated request, or not an environment session → not checked. Headers, cookies and query values never decide this.
 3. Not a member, or the session has no user id or tenant id → refused, `NotMember`.
 4. Full access → allowed.
 5. Endpoint not in the list, or no list read yet → refused, `NotListed` or `ListNotLoaded`.
@@ -485,7 +494,7 @@ Root tenant guard Audited: GET api/Secrets/Gets (Identifier.Api.SecretsControlle
 | `8302` | Information | mode and source at startup |
 | `8303` | Warning | invalid `MemberAccessMode` |
 | `8304` | Information / Warning | document found, or missing, with the exact key looked for |
-| `8305` | Warning | after the first read: each covered endpoint the document does not list, with the exact entry to add |
+| `8305` | Warning | after the first read: each checked endpoint the document does not list, with the exact entry to add |
 | `8306` | Information | after the first read: each document entry that matches no endpoint |
 | `8307` | Error | `ProjectPeoples` could not be read |
 | `8308` | Warning | the document could not be read or parsed (last good copy kept) |
