@@ -243,6 +243,41 @@ public class TenantsCoverageTests
     }
 
     [Fact]
+    [Trait("Category", "Integration")]
+    public async Task GetTenantByApplicationDomain_ShouldPreferTheTenantThatVerifiedTheDomain()
+    {
+        var databaseName = $"tenants-cov-{Guid.NewGuid():N}";
+        var client = new MongoClient(MongoConnectionString);
+        try
+        {
+            // Inserted first, and verified for another domain only: neither makes it the owner.
+            var claimant = MakeTenant("tenant-claimant");
+            claimant.ItemId = "tenant-claimant";
+            claimant.Applications =
+            [
+                new Applications { Domain = "https://shared-cov.local" },
+                new Applications { Domain = "https://other-cov.local", IsDomainVerified = true }
+            ];
+            var owner = MakeTenant("tenant-owner");
+            owner.ItemId = "tenant-owner";
+            owner.Applications = [new Applications { Domain = "https://shared-cov.local", IsDomainVerified = true }];
+            var collection = client.GetDatabase(databaseName).GetCollection<Blocks.Genesis.Tenant>("Tenants");
+            await collection.InsertOneAsync(claimant);
+            await collection.InsertOneAsync(owner);
+
+            using var tenants = CreateTenants(databaseName, out _, out _);
+
+            Assert.Equal("tenant-owner", tenants.GetTenantByApplicationDomain("shared-cov.local")!.TenantId);
+            Assert.Equal("tenant-claimant", tenants.GetTenantByApplicationDomain("other-cov.local")!.TenantId);
+            Assert.Equal("tenant-owner", tenants.GetTenantByApplicationDomain("shared-cov.local")!.TenantId);
+        }
+        finally
+        {
+            await client.DropDatabaseAsync(databaseName);
+        }
+    }
+
+    [Fact]
     public void GetTenantByApplicationDomain_ShouldReturnNull_WhenDatabaseIsUnreachable()
     {
         using var tenants = CreateTenants($"tenants-cov-{Guid.NewGuid():N}", out _, out _, UnreachableConnectionString);

@@ -46,6 +46,10 @@ public sealed class Tenants : ITenants, IDisposable
     private readonly ConcurrentDictionary<string, Lazy<Tenant?>> _tenantLoadInProgress = [];
     private readonly ConcurrentDictionary<string, DateTime> _lastTokenParameterRevalidationUtc = [];
 
+    // When the database was last asked who verified a domain that only unverified tenants are
+    // known for. Holds registered domains only, so unknown hosts cannot grow it.
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastDomainOwnerCheckUtc = new(StringComparer.OrdinalIgnoreCase);
+
     // A disabled tenant is never in the cache. Every write goes through TryCacheTenant and
     // every removal through MarkRemoved, both under this lock. A removal leaves a mark with a
     // new epoch; a database read stores its result only if no removal of that tenant happened
@@ -62,6 +66,10 @@ public sealed class Tenants : ITenants, IDisposable
     // and token validation then fails for that tenant until the pod is restarted.
     // Re-reading the database on that specific miss bounds the damage to this interval.
     private static readonly TimeSpan TokenParameterRevalidationInterval = TimeSpan.FromMinutes(1);
+
+    // How long an unverified tenant is served for a domain before the database is asked again
+    // whether another tenant has verified it. An update event usually brings that tenant sooner.
+    private static readonly TimeSpan DomainOwnerCheckInterval = TimeSpan.FromMinutes(1);
 
     public Tenants(ILogger<Tenants> logger, IBlocksSecret blocksSecret, ICacheClient cacheClient)
         : this(logger, blocksSecret, cacheClient, TimeProvider.System, Environment.GetEnvironmentVariable)
@@ -618,47 +626,48 @@ public sealed class Tenants : ITenants, IDisposable
         _disposed = true;
     }
 
+    /// <summary>
+    /// The tenant an application domain belongs to. Several tenants may list the same domain, so
+    /// the one that verified it wins; a tenant that only lists it is returned when none has.
+    /// </summary>
     public Tenant? GetTenantByApplicationDomain(string appName)
     {
         if (string.IsNullOrWhiteSpace(appName)) return null;
 
         appName = BlocksContext.NormalizeDomain(appName);
 
-        var cachedTenant = _tenantCache.Values
-            .Select(entry => entry.Tenant)
-            .FirstOrDefault(tenant => !tenant.IsDisabled && HasApplicationDomain(tenant, appName));
-
-        if (cachedTenant != null)
+        var owner = FindCachedTenantByDomain(appName, verifiedOnly: true);
+        if (owner != null)
         {
-            // GetTenantByID serves a fresh entry as is and reloads an expired one.
-            var current = GetTenantByID(cachedTenant.TenantId);
-            if (current != null && HasApplicationDomain(current, appName))
-            {
-                return current;
-            }
+            return owner;
+        }
+
+        // Tenants are cached on demand, so the one that verified the domain may not be here yet.
+        var claimant = FindCachedTenantByDomain(appName, verifiedOnly: false);
+        if (claimant != null && IsDomainOwnerCheckRecent(appName))
+        {
+            return claimant;
         }
 
         var readStartedAt = CurrentRemovalEpoch();
         try
         {
-            var builder = Builders<Tenant>.Filter;
-            var domains = new List<string> {
-              "http://" + appName,
-              "https://" + appName,
-            };
-
-            var filter = builder.And(
-                builder.ElemMatch(x => x.Applications, app => domains.Contains(app.Domain)),
-                builder.Where(x => !x.IsDisabled));
-
-            var tenant = _database
-                .GetCollection<Tenant>(BlocksConstants.TenantCollectionName)
-                .Find(filter)
-                .FirstOrDefault();
-
+            var tenant = claimant ?? ReadTenantByDomainFromDb(appName, verifiedOnly: false);
             if (tenant is null)
             {
                 return null;
+            }
+
+            if (!HasApplicationDomain(tenant, appName, verifiedOnly: true))
+            {
+                // Recorded before the read, so a slow or failing database is not asked on every request.
+                _lastDomainOwnerCheckUtc[appName] = _timeProvider.GetUtcNow();
+                tenant = ReadTenantByDomainFromDb(appName, verifiedOnly: true) ?? tenant;
+            }
+
+            if (ReferenceEquals(tenant, claimant))
+            {
+                return claimant;
             }
 
             var cached = TryCacheTenant(tenant, TenantCacheSource.DatabaseRead, readStartedAt);
@@ -675,14 +684,52 @@ public sealed class Tenants : ITenants, IDisposable
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to retrieve tenant from DB for Application name: {AppName}", appName);
-            return null;
+            return claimant;
         }
     }
 
-
-    private static bool HasApplicationDomain(Tenant tenant, string normalizedDomain)
+    private Tenant? FindCachedTenantByDomain(string normalizedDomain, bool verifiedOnly)
     {
-        return tenant.Applications.Any(a => string.Equals(BlocksContext.NormalizeDomain(a.Domain), normalizedDomain, StringComparison.OrdinalIgnoreCase));
+        var cachedTenant = _tenantCache.Values
+            .Select(entry => entry.Tenant)
+            .FirstOrDefault(tenant => !tenant.IsDisabled && HasApplicationDomain(tenant, normalizedDomain, verifiedOnly));
+
+        if (cachedTenant is null)
+        {
+            return null;
+        }
+
+        // GetTenantByID serves a fresh entry as is and reloads an expired one.
+        var current = GetTenantByID(cachedTenant.TenantId);
+        return current != null && HasApplicationDomain(current, normalizedDomain, verifiedOnly) ? current : null;
+    }
+
+    private bool IsDomainOwnerCheckRecent(string normalizedDomain) =>
+        _lastDomainOwnerCheckUtc.TryGetValue(normalizedDomain, out var lastCheck)
+        && _timeProvider.GetUtcNow() - lastCheck < DomainOwnerCheckInterval;
+
+    private Tenant? ReadTenantByDomainFromDb(string normalizedDomain, bool verifiedOnly)
+    {
+        var builder = Builders<Tenant>.Filter;
+        var domains = new List<string> {
+          "http://" + normalizedDomain,
+          "https://" + normalizedDomain,
+        };
+
+        var application = verifiedOnly
+            ? builder.ElemMatch(x => x.Applications, app => domains.Contains(app.Domain) && app.IsDomainVerified)
+            : builder.ElemMatch(x => x.Applications, app => domains.Contains(app.Domain));
+
+        return _database
+            .GetCollection<Tenant>(BlocksConstants.TenantCollectionName)
+            .Find(builder.And(application, builder.Where(x => !x.IsDisabled)))
+            .FirstOrDefault();
+    }
+
+    private static bool HasApplicationDomain(Tenant tenant, string normalizedDomain, bool verifiedOnly)
+    {
+        return tenant.Applications.Any(a => (a.IsDomainVerified || !verifiedOnly)
+            && string.Equals(BlocksContext.NormalizeDomain(a.Domain), normalizedDomain, StringComparison.OrdinalIgnoreCase));
     }
 
     private async Task EnsureTraceCollectionExistsAsync(Tenant tenant)

@@ -235,6 +235,72 @@ public class TenantsCacheLifetimeTests
     }
 
     [Theory]
+    [InlineData("a-claimant", "b-owner")]
+    [InlineData("b-claimant", "a-owner")]
+    public void DomainListedByTwoCachedTenants_BelongsToTheOneThatVerifiedIt(string claimantId, string ownerId)
+    {
+        var harness = new Harness();
+        harness.Cache[claimantId] = MakeTenant(claimantId, verified: false);
+        harness.Cache[ownerId] = MakeTenant(ownerId);
+
+        Assert.Equal(ownerId, harness.Sut.GetTenantByApplicationDomain(AppDomain)!.TenantId);
+        Assert.Equal(0, harness.Db.Calls);
+    }
+
+    [Fact]
+    public void UnverifiedCachedTenant_GivesWayToTheOwnerInTheDatabase()
+    {
+        var harness = new Harness();
+        harness.Cache["claimant"] = MakeTenant("claimant", verified: false);
+        harness.Db.Next = () => MakeTenant("owner");
+
+        Assert.Equal("owner", harness.Sut.GetTenantByApplicationDomain(AppDomain)!.TenantId);
+        Assert.Equal(1, harness.Db.Calls);
+
+        // The owner is cached now, so the database is not asked again.
+        Assert.Equal("owner", harness.Sut.GetTenantByApplicationDomain(AppDomain)!.TenantId);
+        Assert.Equal(1, harness.Db.Calls);
+    }
+
+    [Fact]
+    public void DomainNobodyVerified_IsServedToTheClaimant_AndTheOwnerIsLookedUpOncePerMinute()
+    {
+        var harness = new Harness();
+        harness.Cache["claimant"] = MakeTenant("claimant", verified: false);
+
+        Assert.Equal("claimant", harness.Sut.GetTenantByApplicationDomain(AppDomain)!.TenantId);
+        Assert.Equal("claimant", harness.Sut.GetTenantByApplicationDomain(AppDomain)!.TenantId);
+        Assert.Equal(1, harness.Db.Calls);
+
+        harness.Db.Next = () => MakeTenant("owner");
+        harness.Time.Advance(TimeSpan.FromMinutes(1));
+
+        Assert.Equal("owner", harness.Sut.GetTenantByApplicationDomain(AppDomain)!.TenantId);
+        Assert.Equal(2, harness.Db.Calls);
+    }
+
+    [Fact]
+    public void FailedOwnerLookup_KeepsServingTheClaimant_WithoutAskingOnEveryRequest()
+    {
+        var harness = new Harness();
+        harness.Cache["claimant"] = MakeTenant("claimant", verified: false);
+        harness.Db.Next = () => throw new MongoException("down");
+
+        Assert.Equal("claimant", harness.Sut.GetTenantByApplicationDomain(AppDomain)!.TenantId);
+        Assert.Equal("claimant", harness.Sut.GetTenantByApplicationDomain(AppDomain)!.TenantId);
+        Assert.Equal(1, harness.Db.Calls);
+    }
+
+    [Fact]
+    public void UnknownDomain_CostsOneDatabaseRead()
+    {
+        var harness = new Harness();
+
+        Assert.Null(harness.Sut.GetTenantByApplicationDomain("nobody.local"));
+        Assert.Equal(1, harness.Db.Calls);
+    }
+
+    [Theory]
     [InlineData("60", 60)]
     [InlineData(" 15 ", 15)]
     [InlineData(null, 300)]
@@ -476,7 +542,7 @@ public class TenantsCacheLifetimeTests
         Assert.Empty(marks);
     }
 
-    private static Blocks.Genesis.Tenant MakeTenant(string tenantId, string dbName = "db")
+    private static Blocks.Genesis.Tenant MakeTenant(string tenantId, string dbName = "db", bool verified = true)
     {
         return new Blocks.Genesis.Tenant
         {
@@ -484,7 +550,7 @@ public class TenantsCacheLifetimeTests
             DBName = dbName,
             DbConnectionString = "conn",
             CreatedDate = Start.UtcDateTime.AddDays(-30),
-            Applications = [new Applications { Domain = "https://app.local" }],
+            Applications = [new Applications { Domain = "https://app.local", IsDomainVerified = verified }],
             JwtTokenParameters = new JwtTokenParameters
             {
                 Issuer = "issuer",
