@@ -32,6 +32,18 @@ public class Repo : BaseEntity
     // The exact `namespace` param sent to Tekton at deploy time. Null/absent means no live deployment.
     // Never recomputed - it is the only value the delete path is allowed to act on.
     public string DeployedNamespace { get; set; }
+    // How the repository deploys in this environment: "blob" is a static site from blob storage, "k8s" a container.
+    // Null on documents written before 2026-12-30 and until the user chooses: read it as "k8s".
+    [BsonIgnoreIfNull]
+    public string? DeployTarget { get; set; }
+    // True after the first successful deployment: the user can no longer change DeployTarget.
+    // Written only when it is true, so older documents and new repositories have no element.
+    [BsonIgnoreIfDefault]
+    public bool DeployTargetLocked { get; set; }
+    // The exact `blob-container` param sent to Tekton by a static deployment. Null/absent means no files to remove.
+    // Kept when the repository later deploys as a container, until the files are really gone.
+    [BsonIgnoreIfNull]
+    public string? DeployedBlobContainer { get; set; }
     [AllowRules(Validation = RuleAccess.Warned)]
     public string Branch { get; set; }
     public string Commit { get; set; }

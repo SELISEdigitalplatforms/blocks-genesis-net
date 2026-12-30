@@ -21,6 +21,9 @@ public class Build : BaseEntity
     public List<string>? CustomDeploymentUrls { get; set; }
     // Repo.IsCustomDomainOnly as it was when this build was started.
     public bool IsCustomDomainOnly { get; set; }
+    // Repo.DeployTarget as it was when this build was started. Null reads as "k8s".
+    [BsonIgnoreIfNull]
+    public string? DeployTarget { get; set; }
     public string Commit { get; set; }
     public string Branch { get; set; }
     public string ImageName { get; set; }
