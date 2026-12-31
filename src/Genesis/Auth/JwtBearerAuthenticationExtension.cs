@@ -666,7 +666,7 @@ public static class JwtBearerAuthenticationExtension
             Log.Information("[Security] {Payload}", json);
     }
 
-    private static void SetRequestAccessToken(HttpContext context, string token)
+    internal static void SetRequestAccessToken(HttpContext context, string token)
     {
         context.Items[RequestAccessTokenItemKey] = token;
     }
@@ -685,7 +685,7 @@ public static class JwtBearerAuthenticationExtension
     internal static bool IsThirdPartyTokenAccepted(HttpContext context) =>
         context.Items.TryGetValue(ThirdPartyTokenAcceptedItemKey, out var value) && value is true;
 
-    private static void SetRequestTenantId(HttpContext context, string? tenantId)
+    internal static void SetRequestTenantId(HttpContext context, string? tenantId)
     {
         context.Items[RequestTenantIdItemKey] = tenantId ?? string.Empty;
     }
