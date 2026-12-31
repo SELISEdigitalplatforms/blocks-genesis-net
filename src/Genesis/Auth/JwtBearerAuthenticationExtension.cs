@@ -26,6 +26,9 @@ public static class JwtBearerAuthenticationExtension
 {
     private const string RequestAccessTokenItemKey = "blocks.auth.accessToken";
     private const string RequestTenantIdItemKey = "blocks.auth.tenantId";
+    // Set only by this class when it accepts a token of an outside identity provider. Request items cannot be set by
+    // the caller, so the API verification check can rely on it.
+    private const string ThirdPartyTokenAcceptedItemKey = "blocks.auth.thirdPartyAccepted";
 
     public static void JwtBearerAuthentication(this IServiceCollection services)
     {
@@ -60,10 +63,7 @@ public static class JwtBearerAuthenticationExtension
 
     private static async Task HandleMessageReceivedAsync(MessageReceivedContext context)
     {
-        var endpoint = context.HttpContext.GetEndpoint();
-        var allowsAnonymous = endpoint?.Metadata?.GetMetadata<IAllowAnonymous>() != null;
-        var hasAuthorizationMetadata = endpoint?.Metadata?.GetMetadata<IAuthorizeData>() != null;
-        if (allowsAnonymous || !hasAuthorizationMetadata)
+        if (!UserRateLimitMiddleware.IsLimitedEndpoint(context.HttpContext.GetEndpoint()))
         {
             // Skip JWT parsing/validation for public endpoints.
             // Public means either [AllowAnonymous] or no auth attribute at all.
@@ -666,24 +666,32 @@ public static class JwtBearerAuthenticationExtension
             Log.Information("[Security] {Payload}", json);
     }
 
-    private static void SetRequestAccessToken(HttpContext context, string token)
+    internal static void SetRequestAccessToken(HttpContext context, string token)
     {
         context.Items[RequestAccessTokenItemKey] = token;
     }
 
-    private static string GetRequestAccessToken(HttpContext context)
+    /// <summary>The access token authentication read for this request (from the header or the cookie); empty when none.</summary>
+    internal static string GetRequestAccessToken(HttpContext context)
     {
         return context.Items.TryGetValue(RequestAccessTokenItemKey, out var token)
             ? token?.ToString() ?? string.Empty
             : string.Empty;
     }
 
-    private static void SetRequestTenantId(HttpContext context, string? tenantId)
+    internal static void MarkThirdPartyTokenAccepted(HttpContext context) => context.Items[ThirdPartyTokenAcceptedItemKey] = true;
+
+    /// <summary>True when authentication accepted a token of an outside identity provider for this request.</summary>
+    internal static bool IsThirdPartyTokenAccepted(HttpContext context) =>
+        context.Items.TryGetValue(ThirdPartyTokenAcceptedItemKey, out var value) && value is true;
+
+    internal static void SetRequestTenantId(HttpContext context, string? tenantId)
     {
         context.Items[RequestTenantIdItemKey] = tenantId ?? string.Empty;
     }
 
-    private static string? GetRequestTenantId(HttpContext context)
+    /// <summary>The tenant ID with which the request's access token was validated; null when none.</summary>
+    internal static string? GetRequestTenantId(HttpContext context)
     {
         var tenantId = context.Items.TryGetValue(RequestTenantIdItemKey, out var value)
             ? value?.ToString()
@@ -993,6 +1001,9 @@ public static class JwtBearerAuthenticationExtension
 
             if (validatedPrincipal.Identity is ClaimsIdentity claimsIdentity)
             {
+                // The background mark is Blocks' own: absent after sign-in whatever the provider minted and however
+                // its mapping is configured, also when no mapped context is stamped below.
+                RemoveClaims(claimsIdentity, BlocksContext.BACKGROUND_CLAIM);
                 HandleTokenIssuer(claimsIdentity, context.Request.GetDisplayUrl(), string.Empty);
                 var mappedContext = StoreThirdPartyBlocksContextActivity(claimsIdentity, context, tenant, provider);
 
@@ -1011,6 +1022,7 @@ public static class JwtBearerAuthenticationExtension
 
             context.Principal = validatedPrincipal;
             context.HttpContext.User = validatedPrincipal;
+            MarkThirdPartyTokenAccepted(context.HttpContext);
 
             // Sets Result on the event context ASP.NET is holding, which is what stops the handler.
             // Without it the accepted token still falls through to primary validation, fails against
@@ -1475,6 +1487,7 @@ public static class JwtBearerAuthenticationExtension
             BlocksContext.ORGANIZATION_ID_CLAIM,
             BlocksContext.IMPERSONATED_CLAIM,
             BlocksContext.IMPERSONATION_SESSION_ID_CLAIM,
+            BlocksContext.BACKGROUND_CLAIM,
             BlocksContext.CLIENT_ID_CLAIM,
             BlocksContext.ROLES_CLAIM,
             identity.RoleClaimType
@@ -1510,6 +1523,14 @@ public static class JwtBearerAuthenticationExtension
             {
                 identity.AddClaim(new Claim(type, value));
             }
+        }
+    }
+
+    private static void RemoveClaims(ClaimsIdentity identity, string type)
+    {
+        foreach (var claim in identity.Claims.Where(c => string.Equals(c.Type, type, StringComparison.Ordinal)).ToArray())
+        {
+            identity.TryRemoveClaim(claim);
         }
     }
 

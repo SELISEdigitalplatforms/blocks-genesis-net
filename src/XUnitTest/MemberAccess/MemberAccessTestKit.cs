@@ -4,7 +4,7 @@ using Microsoft.Extensions.Logging;
 namespace XUnitTest.MemberAccessChecks;
 
 /// <summary>A log entry with its event id.</summary>
-internal sealed record LogEntry(int EventId, LogLevel Level, string Message);
+internal sealed record LogEntry(int EventId, LogLevel Level, string Message, Exception? Exception = null);
 
 /// <summary>Captures every log line with its event id, from every category.</summary>
 internal sealed class RecordingLogger : ILogger
@@ -27,7 +27,7 @@ internal sealed class RecordingLogger : ILogger
     {
         lock (_gate)
         {
-            _entries.Add(new LogEntry(eventId.Id, logLevel, formatter(state, exception)));
+            _entries.Add(new LogEntry(eventId.Id, logLevel, formatter(state, exception), exception));
         }
     }
 

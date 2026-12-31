@@ -11,6 +11,8 @@ namespace XUnitTest.Delegation;
 /// Section 5.5: discovery first, a complete configured URL as fallback, and a hard startup failure
 /// when neither is present. The path is never guessed.
 /// </summary>
+// Sets BLOCKS_IAM_BASE_URL in the process environment, which the API verification MFA tests read too.
+[Collection("IamBaseUrlEnvironment")]
 public class DelegationTokenEndpointResolverTests : IDisposable
 {
     private const string TenantId = "tenant-1";

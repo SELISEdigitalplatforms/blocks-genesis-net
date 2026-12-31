@@ -166,7 +166,7 @@ MaxFailedBatches=100
 
 ## Middleware pipeline (API)
 
-`HSTS -> CORS -> Health endpoints (/ping, /health/live, /health/ready) -> Swagger (when configured) -> Routing -> TenantValidation -> GlobalExceptionHandler -> Authentication -> Authorization -> UserRateLimit -> OnboardingApiAccess -> RootTenantGuard -> MemberAccess (only when `MemberAccessMode` is `Audit` or `Enforce`) -> Antiforgery -> Controllers`
+`HSTS -> CORS -> Health endpoints (/ping, /health/live, /health/ready) -> Swagger (when configured) -> Routing -> TenantValidation -> GlobalExceptionHandler -> Authentication -> Authorization -> UserRateLimit -> OnboardingApiAccess -> RootTenantGuard -> MemberAccess (only when `MemberAccessMode` is `Audit` or `Enforce`) -> ApiVerification (only with `AddApiVerification`) -> Antiforgery -> Controllers`
 
 ## Root cross-tenant API access
 
@@ -199,6 +199,18 @@ A project owner chooses, per environment, which console menus a member may use a
 - `Enforce`: `403` `"Forbidden: Feature_Access_Denied"` (plus `RequiredAccess` when the member holds none of the listed operations; also for unlisted endpoints, non-members, or no document read yet), `503` `"Service_Unavailable: Member_Access_Unavailable"` when `ProjectPeoples` cannot be read. `Audit` lets these through with one warning (event id `8301`) or error (`8307`). Startup lines: `8302` mode, `8304` document found or missing with the key, `8305` each unlisted endpoint with the entry to add, `8306` each entry that matches no endpoint.
 - In service code: `IMemberAccess.GetAsync(tenantId, userId, fresh)` (registered whatever the mode) and `HttpContext.GetMemberAccess()` after the check. A service with its own pipeline adds `app.UseMemberAccess()` after `app.UseRootTenantGuard()`.
 - Rollout per service: store the document, upgrade (still `Off`), `Audit` on dev and fix the document from the startup and `8301` lines, then `Enforce` on dev, stg and prod.
+
+See the repository README for the full contract.
+
+## Captcha and MFA check for named APIs
+
+A project decides which of its APIs need a captcha, an MFA code or both on every call. A service switches the check on with `services.AddApiVerification<MyCaptchaSecret>()` (`MyCaptchaSecret : IApiVerificationCaptchaSecret`, which gives the captcha secret by its ID, for example from Blocks Secrets); `ConfigureApiBranchMiddleware` then adds `UseApiVerification()` right after the member access check. Without the registration nothing is added and nothing is read.
+
+- Checked: endpoints with a route name (`Name = "…"` on the route attribute) that have a rule for this service (`IBlocksSecret.ServiceName`) in the environment's `ApiVerificationRules` collection (`ApiVerificationRule`, written by blocks-os). Rules are cached 30 s per environment with shared reads; a failed read keeps the last good copy.
+- Values: headers `X-Blocks-Captcha-Token`, `X-Blocks-Mfa-Id`, `X-Blocks-Mfa-Code`, or the top-level body fields `blocksCaptchaToken`, `blocksMfaId`, `blocksMfaCode` (JSON object or form without a file, at most 1 MB; the API still reads the whole body). The header wins.
+- Order: public endpoints need the captcha from every caller; root impersonation tokens pass; tokens without a user pass only with `AllowUserless` (`user_required`); tokens with the signed `blocks_background` claim pass only with `AllowBackground` (`background_not_allowed`); then captcha (reCAPTCHA or hCaptcha `siteverify`), then MFA (`IApiVerificationMfa`; the default HTTP version calls blocks-iam at `BLOCKS_IAM_BASE_URL`, and a service's own registration wins). Outside identity provider tokens are never exempt.
+- Refusals: `403` with `Code` `verification_required`, `captcha_invalid`, `mfa_invalid`, `mfa_setup_required`, `mfa_locked`, `user_required` or `background_not_allowed` and `RequiredChecks` (`captcha, mfa`); `503` `verification_unavailable` when the rules, the captcha or MFA cannot be used. Constants in `ApiVerificationConstants`.
+- Log lines `8401` (403), `8402` (503 with part and reason), `8403` (rules not read), `8404` (startup). The values, the secret and the token are never logged and are `[REDACTED]` in traces.
 
 See the repository README for the full contract.
 

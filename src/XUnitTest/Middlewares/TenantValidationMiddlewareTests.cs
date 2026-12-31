@@ -142,6 +142,56 @@ public class TenantValidationMiddlewareTests
         Assert.Equal("chunk-1chunk-2", responseBody);
     }
 
+#pragma warning disable CA1707, CA2007 // same naming and await style as the tests around it
+    // C16 of blocks-genesis-net#255: the captcha and MFA values never reach the trace, as headers or as query values.
+    [Fact]
+    public async Task InvokeAsync_RedactsApiVerificationValues_InTheTrace()
+    {
+        var originalTestMode = BlocksContext.IsTestMode;
+        try
+        {
+            BlocksContext.IsTestMode = true;
+            BlocksContext.ClearContext();
+
+            var tenants = new Mock<ITenants>();
+            tenants.Setup(t => t.GetTenantByID("tenant-1")).Returns(CreateTenant("tenant-1", "app.local"));
+            var middleware = new TenantValidationMiddleware(_ => Task.CompletedTask, tenants.Object, new Mock<ICryptoService>().Object, Array.Empty<string>());
+            var context = CreateHttpContext("app.local");
+            context.Request.Headers[BlocksConstants.BlocksKey] = "tenant-1";
+            context.Request.Headers[ApiVerificationConstants.CaptchaTokenHeader] = "captcha-value-1";
+            context.Request.Headers[ApiVerificationConstants.MfaIdHeader] = "mfa-id-value-2";
+            context.Request.Headers[ApiVerificationConstants.MfaCodeHeader] = "mfa-code-value-3";
+            context.Request.QueryString = new QueryString("?blocksCaptchaToken=captcha-value-4&blocksMfaId=mfa-id-value-5&blocksMfaCode=mfa-code-value-6");
+
+            using var activity = new Activity("tenant-validation").Start();
+            await middleware.InvokeAsync(context);
+
+            var headers = activity.GetTagItem("http.headers") as string;
+            var query = activity.GetTagItem("http.query") as string;
+            Assert.NotNull(headers);
+            Assert.NotNull(query);
+            foreach (var value in new[] { "captcha-value-1", "mfa-id-value-2", "mfa-code-value-3" })
+            {
+                Assert.DoesNotContain(value, headers, StringComparison.Ordinal);
+            }
+
+            foreach (var value in new[] { "captcha-value-4", "mfa-id-value-5", "mfa-code-value-6" })
+            {
+                Assert.DoesNotContain(value, query, StringComparison.Ordinal);
+            }
+
+            Assert.Contains("X-Blocks-Mfa-Code\":\"[REDACTED]", headers, StringComparison.Ordinal);
+            Assert.Contains("blocksMfaCode\":\"[REDACTED]", query, StringComparison.Ordinal);
+        }
+        finally
+        {
+            BlocksContext.ClearContext();
+            BlocksContext.IsTestMode = originalTestMode;
+        }
+    }
+
+#pragma warning restore CA1707, CA2007
+
     private static DefaultHttpContext CreateHttpContext(string host)
     {
         var context = new DefaultHttpContext();
