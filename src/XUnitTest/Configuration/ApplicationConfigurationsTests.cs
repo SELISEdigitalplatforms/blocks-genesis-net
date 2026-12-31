@@ -1,5 +1,7 @@
 using Blocks.Genesis;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
@@ -126,6 +128,57 @@ public class ApplicationConfigurationsTests
         Assert.True(beforeControllerMappingCalled);
         Assert.True(afterControllerMappingCalled);
     }
+
+#pragma warning disable CA1707, CA2007 // same naming and await style as the tests around it
+    // C18 of blocks-genesis-net#255: the shared CORS policy lets an allowed origin send the three verification headers.
+    [Fact]
+    public async Task ConfigureMicroserviceMiddleware_CorsPreflight_AllowsApiVerificationHeaders()
+    {
+        SetPrivateStaticField("_blocksSecret", new BlocksSecret { EnableHsts = false, AllowedCorsOrigins = "https://allowed.example.com" });
+        SetPrivateStaticField("_blocksSwaggerOptions", null);
+        SetPrivateStaticField("_serviceName", "svc-cors");
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        RegisterApiPrerequisites(builder.Services);
+        builder.Services.AddSingleton(Mock.Of<IBlocksSecret>(s => s.DatabaseConnectionString == "mongodb://127.0.0.1:27017" && s.RootDatabaseName == "cors-test"));
+        builder.Services.AddSingleton(Mock.Of<ICryptoService>());
+        builder.Services.AddSingleton(Mock.Of<IDbContextProvider>());
+        builder.Services.AddAuthentication();
+        builder.Services.AddAuthorization();
+        builder.Services.AddAntiforgery();
+        builder.Services.AddControllers();
+        await using var app = builder.Build();
+        ApplicationConfigurations.ConfigureMicroserviceMiddleware(app);
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+
+        var requested = string.Join(",", ApiVerificationConstants.CaptchaTokenHeader, ApiVerificationConstants.MfaIdHeader, ApiVerificationConstants.MfaCodeHeader);
+        using var allowed = new HttpRequestMessage(HttpMethod.Options, "/api/os/example");
+        allowed.Headers.Add("Origin", "https://allowed.example.com");
+        allowed.Headers.Add("Access-Control-Request-Method", "POST");
+        allowed.Headers.Add("Access-Control-Request-Headers", requested);
+        var response = await client.SendAsync(allowed);
+
+        Assert.Equal(System.Net.HttpStatusCode.NoContent, response.StatusCode);
+        Assert.Equal("https://allowed.example.com", response.Headers.GetValues("Access-Control-Allow-Origin").Single());
+        var allowedHeaders = string.Join(",", response.Headers.GetValues("Access-Control-Allow-Headers"));
+        foreach (var header in requested.Split(','))
+        {
+            Assert.Contains(header, allowedHeaders, StringComparison.OrdinalIgnoreCase);
+        }
+
+        using var other = new HttpRequestMessage(HttpMethod.Options, "/api/os/example");
+        other.Headers.Add("Origin", "https://other.example.com");
+        other.Headers.Add("Access-Control-Request-Method", "POST");
+        other.Headers.Add("Access-Control-Request-Headers", requested);
+        var refused = await client.SendAsync(other);
+        Assert.False(refused.Headers.Contains("Access-Control-Allow-Origin"));
+
+        await app.StopAsync();
+    }
+
+#pragma warning restore CA1707, CA2007
 
     [Fact]
     public void GetAppSettingsFileName_ShouldReturnDefault_WhenEnvironmentIsMissing()

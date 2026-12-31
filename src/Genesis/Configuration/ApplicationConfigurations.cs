@@ -404,6 +404,9 @@ public static class ApplicationConfigurations
         // After the root tenant guard: narrows an environment session to the menus and actions its project owner chose.
         app.UseMemberAccess();
 
+        // After every other access check, so their refusals use no captcha or MFA code up. Only with AddApiVerification.
+        app.UseApiVerification();
+
         afterAuthorization?.Invoke(app);
     }
 

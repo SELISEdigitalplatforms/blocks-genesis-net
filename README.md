@@ -253,6 +253,7 @@ All types below live in the `Blocks.Genesis` namespace.
 | Utilities | `ICryptoService` (SHA-256 hash, HMAC-SHA256, constant-time comparison), `IVault`, `VaultType` |
 | Middleware | `GlobalExceptionHandlerMiddleware`, `RequestMetricsMiddleware`, `TenantValidationMiddleware`, `RootTenantGuardMiddleware`, `RootTenantGuardExtensions.UseRootTenantGuard`, `RootTenantGuardSettings`, `RootTenantGuardMode`, `MemberAccessExtensions.UseMemberAccess`, `MemberAccessSettings`, `MemberAccessMode` |
 | Member access | `IMemberAccess`, `MemberAccess`, `HttpContext.GetMemberAccess()`, `ProjectFeatureGuards`, `ProjectFeature`, `ProjectFeatureOperation` |
+| API verification | `ApiVerificationExtensions.AddApiVerification<TCaptchaSecret>`, `ApiVerificationExtensions.UseApiVerification`, `IApiVerificationCaptchaSecret`, `IApiVerificationMfa`, `ApiVerificationMfaResult`, `ApiVerificationConstants`, `Entities.Os.ApiVerificationRule`, `BlocksContext.BACKGROUND_CLAIM` and `BlocksContext.IsBackground` (see [Captcha and MFA check for named APIs](#captcha-and-mfa-check-for-named-apis)) |
 | API docs | `BlocksApiDocExtensions.AddBlocksSwagger`, `BlocksSwaggerOptions` |
 | Exceptions | `BlocksException`, `BlocksValidationException`, `BlocksAuthenticationException`, `BlocksNotFoundException`, `BlocksRateLimitException` |
 
@@ -291,7 +292,7 @@ With Azure Key Vault the same names are used without the `BlocksSecret__` prefix
 | `ServiceBusConnectionString` | none | When set, logs and traces are forwarded to the LMT pipeline over the message bus instead of being written directly to MongoDB |
 | `MaxRetries` | `3` | LMT send retry attempts (also settable as `Lmt:MaxRetries` in `appsettings.json`) |
 | `MaxFailedBatches` | `100` | LMT failed-batch queue size (also settable as `Lmt:MaxFailedBatches`) |
-| `BLOCKS_IAM_BASE_URL` | none | IAM's **internal** base URL, used to discover the token endpoint for delegated access. Required unless `BLOCKS_IAM_TOKEN_ENDPOINT` is set — **the host will not start without one of the two** |
+| `BLOCKS_IAM_BASE_URL` | none | IAM's **internal** base URL, used to discover the token endpoint for delegated access. Required unless `BLOCKS_IAM_TOKEN_ENDPOINT` is set — **the host will not start without one of the two**. Also the address of the MFA requests of the [captcha and MFA check](#captcha-and-mfa-check-for-named-apis) (HTTP version), found in the same places |
 | `BLOCKS_IAM_TOKEN_ENDPOINT` | none | Fallback for the above: the complete token endpoint URL, e.g. `http://blocks-iam:8080/api/oidc/token` |
 
 `src/Genesis/setup_env.sh` exports placeholder values for all core secrets for a local session (`source setup_env.sh`), and `.env.example` at the repository root shows a working local configuration for the docker-compose services.
@@ -302,7 +303,7 @@ Every API service exposes health endpoints: `/ping` (all checks), `/health/live`
 
 Middleware order set up by `ConfigureMiddleware`:
 
-`HSTS -> CORS -> Health endpoints -> Swagger (when configured) -> Routing -> TenantValidation -> GlobalExceptionHandler -> Authentication -> Authorization -> UserRateLimit -> OnboardingApiAccess -> RootTenantGuard -> MemberAccess (only when `MemberAccessMode` is `Audit` or `Enforce`) -> Antiforgery -> Controllers`
+`HSTS -> CORS -> Health endpoints -> Swagger (when configured) -> Routing -> TenantValidation -> GlobalExceptionHandler -> Authentication -> Authorization -> UserRateLimit -> OnboardingApiAccess -> RootTenantGuard -> MemberAccess (only when `MemberAccessMode` is `Audit` or `Enforce`) -> ApiVerification (only with `AddApiVerification`) -> Antiforgery -> Controllers`
 
 ## Rate limiting per user and per OAuth client
 
@@ -504,6 +505,96 @@ The attribute does not let a console user's own root token or a machine token in
 1. Store the service's document under `project-feature-guards:{ServiceName}` and upgrade Genesis (still `Off`).
 2. Set `MemberAccessMode=Audit` on dev. Read the startup lines (`8304`, `8305`, `8306`) and fix the document; then use the console as members with limited grants and read the `8301` warnings.
 3. Set `MemberAccessMode=Enforce` on dev, then stg, then prod. To switch back quickly, set `Audit` or `Off` and restart.
+
+## Captcha and MFA check for named APIs
+
+**Why.** A project decides which of its APIs need a captcha, an MFA code or both on **every** call. The check runs once, in the shared pipeline, so a service adds it with one registration and no check code in its controllers. Nothing is remembered: every protected call costs one or two verifications, and APIs without a rule stay practically free.
+
+**Registration.**
+
+```csharp
+services.AddApiVerification<MyCaptchaSecret>();   // MyCaptchaSecret : class, IApiVerificationCaptchaSecret
+```
+
+- Registers `MyCaptchaSecret` and the HTTP version of `IApiVerificationMfa`, both scoped. A service's own `IApiVerificationMfa` wins, whether it is registered before or after this call (blocks-iam registers an in-process version).
+- `ConfigureApiBranchMiddleware` calls `app.UseApiVerification()` right after the member access check and before the `afterAuthorization` hook; without the registration it adds nothing and no rule is read, so a service behaves exactly as before. A service that builds its own pipeline calls `app.UseApiVerification()` after `app.UseMemberAccess()`.
+- At startup one line (`8404`) names the service name the rules are read for (`IBlocksSecret.ServiceName`).
+
+**The two contracts.**
+
+```csharp
+public interface IApiVerificationCaptchaSecret
+{
+    Task<string?> GetAsync(string secretId, CancellationToken cancellationToken);   // e.g. Blocks Secrets of the current environment
+}
+
+public interface IApiVerificationMfa   // for the user of the current request
+{
+    Task<bool> GetStatusAsync(CancellationToken cancellationToken);   // true: the user has a usable method
+    Task<ApiVerificationMfaResult> VerifyAsync(string mfaId, string code, CancellationToken cancellationToken);
+}
+public enum ApiVerificationMfaResult { Valid, Invalid, SetupRequired, Locked }
+```
+
+The secret source is also called on public APIs without a signed-in user; `null`, an empty value or an exception refuses the call with `503`. The HTTP MFA version calls `GET {BLOCKS_IAM_BASE_URL}/api/mfa/api-verification/status` (`200 {"usable":true|false}`) and `POST {BLOCKS_IAM_BASE_URL}/api/mfa/api-verification/verify` with `{"mfaId":"…","code":"…"}` (`200 {"result":"valid|invalid|setup_required|locked"}`). It forwards the access token authentication accepted (also one that came in a cookie) as `Authorization: Bearer`, `x-blocks-key` with the tenant the token was validated with and `x-blocks-idp` when the caller sent it; no cookie and no other header. It follows no redirect, never repeats a request, and any other status or body is `503`. A verify request that timed out may have used the code up.
+
+**Which APIs.** An endpoint is checked when it has a route name (`[HttpPost("…", Name = "os.example.delete")]`, `IRouteNameMetadata`; every verb of the action) and the environment has a rule for that name and this service. Names are compared trimmed and case-insensitive (`ApiVerificationRule.KeyOf`).
+
+**Rules.** Collection `ApiVerificationRules` in the environment's own database (written by blocks-os; this package only reads): `ApiName`, `ApiNameKey` (`KeyOf(ApiName)`), `Service` (exactly the owning service's `ServiceName`, for example `blocks-iam` or `blocks-os-net-react`), `RequireCaptcha`, `RequireMfa`, `AllowUserless`, `AllowBackground` (`false` when absent), plus the usual dates and authors. The environment is `BlocksContext.TenantId`: the signed `tenant_id` (in an environment session, the opened project), or for a public call the tenant that tenant validation resolved.
+
+**Caching.** One read fetches all rules of this service for the environment. A copy is used for at most 30 seconds from the start of its read; parallel calls share one read, and a caller who leaves does not cancel it. A failed read, a read over 2 seconds or a rule that cannot be parsed keeps the last good copy (`8403`) and is retried after 5 seconds; without any copy, named endpoints answer `503` until a read succeeds. At most 10,000 environments are kept. A rule that requires neither check counts as no rule. A saved, changed or deleted rule is followed after at most 30 seconds plus one read.
+
+**Values.** Each value is trimmed (empty counts as missing); a header wins over the body field, separately for each value; query values are never read.
+
+| Value | Header | Body field (top level) | Longest |
+|---|---|---|---|
+| Captcha token | `X-Blocks-Captcha-Token` | `blocksCaptchaToken` | 8,192 |
+| MFA challenge ID | `X-Blocks-Mfa-Id` | `blocksMfaId` | 256 |
+| MFA code | `X-Blocks-Mfa-Code` | `blocksMfaCode` | 64 |
+
+The body is read only when a rule applies, no exemption holds and a needed header is missing: a JSON object of at most 1 MB (also chunked; only non-empty strings count, so a code keeps its leading zeros), or a url-encoded or multipart form without a file and with `Content-Length` of at most 1 MB. Anything else uses the headers only. The API still reads the complete body, byte for byte, and the fields stay in it. A longer value is invalid and is not sent on. The shared CORS policy already allows any request header for allowed origins.
+
+**Decision** (the first matching row decides):
+
+1. No route name → next.
+2. Rules not available (no copy, or no tenant known) → `verification_unavailable`.
+3. No rule for this name and service → next.
+4. Public endpoint (`[AllowAnonymous]` or no authorization metadata): the captcha for every caller (rows 9 and 10); no token is looked at. A rule that also requires MFA → `verification_unavailable`.
+5. Root impersonation token (signed `impersonated` is `true` and `original_tenant_id` names a root tenant) → next, without a check.
+6. No signed `user_id` → next with `AllowUserless`, otherwise `user_required`.
+7. Background mark (signed `blocks_background` is `true`) → next with `AllowBackground`, otherwise `background_not_allowed`, also when values were sent.
+8. MFA required and a needed value missing → the MFA status: no usable method `mfa_setup_required`, otherwise `verification_required`.
+9. Only the captcha required and missing → `verification_required`.
+10. Captcha required → verified; failure `captcha_invalid`, and MFA is not contacted.
+11. MFA required → verified; `mfa_invalid`, `mfa_setup_required` or `mfa_locked`.
+12. Everything passed → next.
+
+Rows 5 to 7 read the signed claims only, exactly (case included); a header, cookie, query or body value never exempts a call. A token of an outside identity provider is never exempt through rows 5 or 7, and `blocks_background` is removed from every accepted outside token. Every earlier refusal (permission, rate limit, root tenant guard, member access) comes first and uses nothing up.
+
+**Captcha.** The first enabled `captcha` row of the environment's key-value store by item ID, or else the older `Secrets` document (`SecretKey` = `captcha`, `KeyValuePairs` `isEnable`, `provider`, `captchaKey`, `captchaSecret`) when it is enabled; the two are never mixed, and a failed read is `503`. Complete means provider `recaptcha` or `hcaptcha`, a site key and a secret (`SecretId`, asked from `IApiVerificationCaptchaSecret`, or `captchaSecret`). The token is posted as the form fields `secret` and `response` to `https://www.google.com/recaptcha/api/siteverify` or `https://api.hcaptcha.com/siteverify`. `success: true` passes, `success: false` is `captcha_invalid`, except that `missing-input-secret` or `invalid-input-secret` is `503`; any other answer, a connection error or more than 5 seconds in total is `503`. The provider makes sure a token works once. Neither the configuration nor the secret is cached.
+
+**Refusals** (`Content-Type: application/json`, `Errors` first; apps decide on `Code`):
+
+```json
+{"Errors":{"Message":"Forbidden: Verification_Required","Code":"captcha_invalid","RequiredChecks":"captcha, mfa"},"IsSuccess":false}
+```
+
+| Code | Status | `RequiredChecks` |
+|---|---|---|
+| `verification_required`, `captcha_invalid`, `mfa_invalid`, `mfa_setup_required`, `mfa_locked` | 403 | everything the rule requires, in the order `captcha, mfa` |
+| `user_required`, `background_not_allowed` | 403 | left out |
+| `verification_unavailable` | 503, `Message` `Service_Unavailable: Verification_Unavailable` | as above; left out when the rules could not be read |
+
+When the caller has disconnected nothing is written. The header names, body fields, codes and messages are constants in `ApiVerificationConstants`.
+
+**Log lines** (never one of the three values, the captcha secret, the access token or a body; exceptions by type only). The three headers and body field names are also `[REDACTED]` in the request trace.
+
+| Event id | Level | When |
+|---|---|---|
+| `8401` | Information | a 403: API name, code, tenant id, user id |
+| `8402` | Warning | a 503: API name, tenant id, part (`rules`, `captcha` or `mfa`) and a fixed reason such as `no_configuration`, `no_secret`, `timeout` |
+| `8403` | Warning | the rules could not be read: tenant id, exception type, whether an older copy is used |
+| `8404` | Information | startup: the service name the rules are read for |
 
 ## Repository layout
 
