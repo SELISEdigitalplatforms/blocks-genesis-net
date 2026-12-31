@@ -24,7 +24,7 @@ public static class ApiVerificationExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
 
-        services.TryAddSingleton<ApiVerificationRegistration>();
+        services.TryAddSingleton(new ApiVerificationRegistration(typeof(TCaptchaSecret)));
         services.AddScoped<IApiVerificationCaptchaSecret, TCaptchaSecret>();
 
         // TryAdd keeps a version registered earlier; one registered later is resolved anyway, because the last wins.
@@ -78,4 +78,4 @@ public static class ApiVerificationExtensions
 }
 
 /// <summary>Marks that <see cref="ApiVerificationExtensions.AddApiVerification{TCaptchaSecret}"/> was called.</summary>
-internal sealed class ApiVerificationRegistration;
+internal sealed record ApiVerificationRegistration(Type CaptchaSecret);

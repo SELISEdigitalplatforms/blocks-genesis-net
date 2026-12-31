@@ -107,6 +107,13 @@ internal sealed class ApiVerificationMiddleware
             return;
         }
 
+        await CheckSignedInAsync(call, rule).ConfigureAwait(false);
+    }
+
+    // Rows 5 to 7, then the values: a signed-in endpoint with a rule.
+    private async Task CheckSignedInAsync(Call call, ApiVerificationRule rule)
+    {
+        var context = call.Context;
         var user = context.User;
         var thirdParty = JwtBearerAuthenticationExtension.IsThirdPartyTokenAccepted(context);
 
@@ -151,94 +158,111 @@ internal sealed class ApiVerificationMiddleware
 
         var captchaMissing = rule.RequireCaptcha && values.CaptchaToken is null;
         var mfaMissing = rule.RequireMfa && (values.MfaId is null || values.MfaCode is null);
-
-        IApiVerificationMfa? mfa = null;
-        if (rule.RequireMfa && (captchaMissing || mfaMissing))
+        if (captchaMissing || mfaMissing)
         {
-            // Row 8: the status only decides which refusal the app gets; nothing is verified or used up.
-            mfa = ResolveMfa(context);
-            bool usable;
-            try
-            {
-                usable = await RunMfaAsync(mfa, static (m, ct) => m.GetStatusAsync(ct), context.RequestAborted).ConfigureAwait(false);
-            }
-            catch (ApiVerificationUnavailableException ex)
-            {
-                await Unavailable(context, call.ApiName, call.TenantId, ApiVerificationLog.MfaPart, ex.Reason, call.RequiredChecks).ConfigureAwait(false);
-                return;
-            }
-
-            await Refuse(call, usable ? ApiVerificationConstants.VerificationRequired : ApiVerificationConstants.MfaSetupRequired, userId, withRequiredChecks: true)
-                .ConfigureAwait(false);
+            await RefuseMissingAsync(call, rule, userId).ConfigureAwait(false);
             return;
         }
 
-        if (captchaMissing)
+        if (rule.RequireCaptcha && !await VerifyCaptchaAsync(call, values.CaptchaToken!, userId).ConfigureAwait(false))
         {
-            await Refuse(call, ApiVerificationConstants.VerificationRequired, userId, withRequiredChecks: true).ConfigureAwait(false);
             return;
         }
 
-        if (rule.RequireCaptcha)
+        if (rule.RequireMfa && !await VerifyMfaAsync(call, values.MfaId!, values.MfaCode!, userId).ConfigureAwait(false))
         {
-            var token = values.CaptchaToken!;
-            if (token.Length > ApiVerificationConstants.MaxCaptchaTokenLength)
-            {
-                await Refuse(call, ApiVerificationConstants.CaptchaInvalid, userId, withRequiredChecks: true).ConfigureAwait(false);
-                return;
-            }
-
-            var secretSource = Resolve<IApiVerificationCaptchaSecret>(context);
-            var captcha = await _captcha.VerifyAsync(call.TenantId, token, secretSource, context.RequestAborted).ConfigureAwait(false);
-            switch (captcha.Outcome)
-            {
-                case CaptchaOutcome.Invalid:
-                    await Refuse(call, ApiVerificationConstants.CaptchaInvalid, userId, withRequiredChecks: true).ConfigureAwait(false);
-                    return;
-                case CaptchaOutcome.Unavailable:
-                    await Unavailable(context, call.ApiName, call.TenantId, ApiVerificationLog.CaptchaPart, captcha.Reason, call.RequiredChecks).ConfigureAwait(false);
-                    return;
-            }
-        }
-
-        if (rule.RequireMfa)
-        {
-            var mfaId = values.MfaId!;
-            var code = values.MfaCode!;
-            if (mfaId.Length > ApiVerificationConstants.MaxMfaIdLength || code.Length > ApiVerificationConstants.MaxMfaCodeLength)
-            {
-                await Refuse(call, ApiVerificationConstants.MfaInvalid, userId, withRequiredChecks: true).ConfigureAwait(false);
-                return;
-            }
-
-            mfa ??= ResolveMfa(context);
-            ApiVerificationMfaResult result;
-            try
-            {
-                result = await RunMfaAsync(mfa, (m, ct) => m.VerifyAsync(mfaId, code, ct), context.RequestAborted).ConfigureAwait(false);
-            }
-            catch (ApiVerificationUnavailableException ex)
-            {
-                await Unavailable(context, call.ApiName, call.TenantId, ApiVerificationLog.MfaPart, ex.Reason, call.RequiredChecks).ConfigureAwait(false);
-                return;
-            }
-
-            var code403 = result switch
-            {
-                ApiVerificationMfaResult.Valid => null,
-                ApiVerificationMfaResult.SetupRequired => ApiVerificationConstants.MfaSetupRequired,
-                ApiVerificationMfaResult.Locked => ApiVerificationConstants.MfaLocked,
-                _ => ApiVerificationConstants.MfaInvalid,
-            };
-
-            if (code403 is not null)
-            {
-                await Refuse(call, code403, userId, withRequiredChecks: true).ConfigureAwait(false);
-                return;
-            }
+            return;
         }
 
         await _next(context).ConfigureAwait(false);
+    }
+
+    // Row 8 asks the MFA status only to choose the refusal the app gets; nothing is verified or used up. Row 9 is the rest.
+    private async Task RefuseMissingAsync(Call call, ApiVerificationRule rule, string userId)
+    {
+        var code = ApiVerificationConstants.VerificationRequired;
+        if (rule.RequireMfa)
+        {
+            var context = call.Context;
+            try
+            {
+                var usable = await RunMfaAsync(ResolveMfa(context), static (m, ct) => m.GetStatusAsync(ct), context.RequestAborted).ConfigureAwait(false);
+                if (!usable)
+                {
+                    code = ApiVerificationConstants.MfaSetupRequired;
+                }
+            }
+            catch (ApiVerificationUnavailableException ex)
+            {
+                await Unavailable(context, call.ApiName, call.TenantId, ApiVerificationLog.MfaPart, ex.Reason, call.Checks).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        await Refuse(call, code, userId, withRequiredChecks: true).ConfigureAwait(false);
+    }
+
+    // True when the captcha passed; otherwise the response is already written.
+    private async Task<bool> VerifyCaptchaAsync(Call call, string token, string userId)
+    {
+        if (token.Length > ApiVerificationConstants.MaxCaptchaTokenLength)
+        {
+            await Refuse(call, ApiVerificationConstants.CaptchaInvalid, userId, withRequiredChecks: true).ConfigureAwait(false);
+            return false;
+        }
+
+        var context = call.Context;
+        var secretSource = Resolve<IApiVerificationCaptchaSecret>(context);
+        var captcha = await _captcha.VerifyAsync(call.TenantId, token, secretSource, context.RequestAborted).ConfigureAwait(false);
+        switch (captcha.Outcome)
+        {
+            case CaptchaOutcome.Invalid:
+                await Refuse(call, ApiVerificationConstants.CaptchaInvalid, userId, withRequiredChecks: true).ConfigureAwait(false);
+                return false;
+            case CaptchaOutcome.Unavailable:
+                await Unavailable(context, call.ApiName, call.TenantId, ApiVerificationLog.CaptchaPart, captcha.Reason, call.Checks).ConfigureAwait(false);
+                return false;
+            default:
+                return true;
+        }
+    }
+
+    // True when the code is valid; otherwise the response is already written.
+    private async Task<bool> VerifyMfaAsync(Call call, string mfaId, string code, string userId)
+    {
+        if (mfaId.Length > ApiVerificationConstants.MaxMfaIdLength || code.Length > ApiVerificationConstants.MaxMfaCodeLength)
+        {
+            await Refuse(call, ApiVerificationConstants.MfaInvalid, userId, withRequiredChecks: true).ConfigureAwait(false);
+            return false;
+        }
+
+        var context = call.Context;
+        ApiVerificationMfaResult result;
+        try
+        {
+            result = await RunMfaAsync(ResolveMfa(context), (m, ct) => m.VerifyAsync(mfaId, code, ct), context.RequestAborted).ConfigureAwait(false);
+        }
+        catch (ApiVerificationUnavailableException ex)
+        {
+            await Unavailable(context, call.ApiName, call.TenantId, ApiVerificationLog.MfaPart, ex.Reason, call.Checks).ConfigureAwait(false);
+            return false;
+        }
+
+        var refusal = result switch
+        {
+            ApiVerificationMfaResult.Valid => null,
+            ApiVerificationMfaResult.SetupRequired => ApiVerificationConstants.MfaSetupRequired,
+            ApiVerificationMfaResult.Locked => ApiVerificationConstants.MfaLocked,
+            _ => ApiVerificationConstants.MfaInvalid,
+        };
+
+        if (refusal is null)
+        {
+            return true;
+        }
+
+        await Refuse(call, refusal, userId, withRequiredChecks: true).ConfigureAwait(false);
+        return false;
     }
 
     private static IApiVerificationMfa? ResolveMfa(HttpContext context) => Resolve<IApiVerificationMfa>(context);
@@ -332,7 +356,7 @@ internal sealed class ApiVerificationMiddleware
     {
         ApiVerificationLog.Refused(_logger, call.ApiName, code, call.TenantId, string.IsNullOrWhiteSpace(userId) ? NoValue : userId);
         return Write(call.Context, StatusCodes.Status403Forbidden, ApiVerificationConstants.ForbiddenMessage, code,
-            withRequiredChecks ? call.RequiredChecks : null);
+            withRequiredChecks ? call.Checks : null);
     }
 
     private Task Unavailable(HttpContext context, string apiName, string tenantId, string part, string reason, string? requiredChecks)
@@ -360,8 +384,8 @@ internal sealed class ApiVerificationMiddleware
 
         context.Response.StatusCode = status;
         context.Response.ContentType = "application/json";
-        return context.Response.WriteAsync(JsonSerializer.Serialize(new BaseResponse { IsSuccess = false, Errors = errors }));
+        return context.Response.WriteAsync(JsonSerializer.Serialize(new BaseResponse { IsSuccess = false, Errors = errors }), context.RequestAborted);
     }
 
-    private sealed record Call(HttpContext Context, string ApiName, string TenantId, string RequiredChecks);
+    private sealed record Call(HttpContext Context, string ApiName, string TenantId, string Checks);
 }
