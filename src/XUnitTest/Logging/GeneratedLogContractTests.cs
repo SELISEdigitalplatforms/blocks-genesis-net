@@ -19,6 +19,7 @@ public class GeneratedLogContractTests
     [InlineData("Blocks.Genesis.ConfigureAzureServiceBusLog, Blocks.Genesis")]
     [InlineData("Blocks.Genesis.Health.GenesisHealthPingLog, Blocks.Genesis")]
     [InlineData("Blocks.Genesis.RootTenantGuardLog, Blocks.Genesis")]
+    [InlineData("Blocks.Genesis.ApiVerificationLog, Blocks.Genesis")]
     [InlineData("SeliseBlocks.LMT.Client.LmtServiceBusSenderLog, Blocks.LMT.Client")]
     public void LogMethods_ShouldEmitDeclaredEventIdAndLevel_AndSkipWhenDisabled(string typeName)
     {

@@ -12,6 +12,9 @@ public class OsEntitiesTests
     // The package class must write exactly these bytes. A changed hash = a document change: owner decision, not a hash update.
     private static readonly Dictionary<string, string> ServiceClassBsonHashes = new(StringComparer.Ordinal)
     {
+        // ApiVerificationRule: new in the package 2026-12-31 (blocks-genesis-net#255), not moved from a service class;
+        // the hashes fix the stored field names of spec 6.2.
+        ["Blocks.Genesis.Entities.Os.ApiVerificationRule"] = "21DF025D19A0BB6C0F80F715544E2F4B 69205C136698BFB8AF2084FA8969DB19 453DEFA36C6592886306C94391A2C787",
         // Filled-sample hashes of every BaseEntity class changed on purpose 2026-10-14 (owner decision): BaseEntity gained
         // nullable Create/Read/Update/Delete access lists ([BsonIgnoreIfNull]); default and all-null bytes are unchanged.
         // All three hashes changed on purpose 2026-11-03 (owner decision: blocks-genesis-net#194, approved): CreatedFromDefault,
@@ -68,6 +71,33 @@ public class OsEntitiesTests
     [Theory]
     [MemberData(nameof(CatalogClasses))]
     public void CatalogEntity_NameBaseAndIgnoreExtraElements(string cls) => EntityAssertions.CatalogEntity(cls);
+
+    // blocks-genesis-net#255 spec 6.2: the stored field names, unknown fields ignored, absent flags false.
+    [Fact]
+    public void ApiVerificationRule_StoredFieldNames_UnknownIgnored_AbsentFalse()
+    {
+        var doc = new Blocks.Genesis.Entities.Os.ApiVerificationRule { ItemId = "r1", ApiName = "Os.X", ApiNameKey = "os.x", Service = "blocks-iam" }.ToBsonDocument();
+        Assert.Equal(
+            ["_id", "ApiName", "ApiNameKey", "Service", "RequireCaptcha", "RequireMfa", "AllowUserless", "AllowBackground",
+             "CreatedDate", "LastUpdatedDate", "CreatedBy", "LastUpdatedBy"],
+            doc.Names);
+        Assert.Equal("ApiVerificationRules", Blocks.Genesis.Entities.Os.ApiVerificationRule.CollectionName);
+
+        var read = BsonSerializer.Deserialize<Blocks.Genesis.Entities.Os.ApiVerificationRule>(
+            new BsonDocument { { "_id", "r2" }, { "ApiName", "a" }, { "Service", "s" }, { "RequireMfa", true }, { "SomethingNew", 1 } });
+        Assert.True(read.RequireMfa);
+        Assert.False(read.RequireCaptcha);
+        Assert.False(read.AllowUserless);
+        Assert.False(read.AllowBackground);
+    }
+
+    [Theory]
+    [InlineData("os.example.delete", "os.example.delete")]
+    [InlineData("  OS.Example.DELETE \t", "os.example.delete")]
+    [InlineData("", "")]
+    [InlineData(null, "")]
+    public void ApiVerificationRule_KeyOf_TrimmedLowerInvariant(string? name, string expected) =>
+        Assert.Equal(expected, Blocks.Genesis.Entities.Os.ApiVerificationRule.KeyOf(name));
 
     [Fact]
     public void MailServerConfiguration_NullSnsFlag_ReadsAsFalse()

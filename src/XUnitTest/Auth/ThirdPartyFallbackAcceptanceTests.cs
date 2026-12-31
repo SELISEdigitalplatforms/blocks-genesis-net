@@ -173,10 +173,44 @@ public class ThirdPartyFallbackAcceptanceTests
         Assert.Empty(BlocksContext.CreateFromClaimsIdentity(identity).Roles);
     }
 
+    /// <summary>
+    /// C9 of the API verification check (blocks-genesis-net#255): after sign-in with an outside provider's token the
+    /// background mark is gone and the request carries the note the check reads, so neither the mark nor impersonation
+    /// claims exempt it, whatever their spelling and however the provider's mapping is configured.
+    /// </summary>
+    [Theory]
+    [InlineData(true, null)]
+    [InlineData(true, "org-from-provider")]
+    [InlineData(false, null)]
+    public async Task ApiVerification_AcceptedToken_NoBackgroundMark_AndNotedAsThirdParty(bool withMapping, string? organizationId)
+    {
+        var claims = new Dictionary<string, object>
+        {
+            [BlocksContext.BACKGROUND_CLAIM] = "true",
+            ["Blocks_Background"] = "true",
+            [BlocksContext.IMPERSONATED_CLAIM] = "true",
+            [BlocksContext.ORIGINAL_TENANT_ID_CLAIM] = "root-tenant",
+        };
+
+        var context = await RunMessageReceivedAsync(organizationId, extraClaims: claims, withMapping: withMapping);
+
+        Assert.True(context.Result?.Succeeded);
+        var identity = (ClaimsIdentity)context.Result!.Principal!.Identity!;
+        Assert.Empty(identity.FindAll(BlocksContext.BACKGROUND_CLAIM));
+        Assert.False(BlocksContext.CreateFromClaimsIdentity(identity).IsBackground);
+        Assert.True(JwtBearerAuthenticationExtension.IsThirdPartyTokenAccepted(context.HttpContext));
+        if (withMapping)
+        {
+            Assert.Empty(identity.FindAll(BlocksContext.IMPERSONATED_CLAIM));
+            Assert.Empty(identity.FindAll(BlocksContext.ORIGINAL_TENANT_ID_CLAIM).Where(c => c.Value == "root-tenant"));
+        }
+    }
+
     private static async Task<MessageReceivedContext> RunMessageReceivedAsync(
         string? providerOrganizationId = null,
         string rolesMapping = NsRoles,
-        IDictionary<string, object>? extraClaims = null)
+        IDictionary<string, object>? extraClaims = null,
+        bool withMapping = true)
     {
         var crypto = new CryptoService();
 
@@ -210,14 +244,16 @@ public class ThirdPartyFallbackAcceptanceTests
             Audiences = [Audience],
             Algorithms = [JwtSigningAlgorithm.HS256],
             SigningSecretCipher = crypto.Encrypt(SigningSecret, Salt),
-            ClaimsMapping = new ThirdPartyClaimsMapping
-            {
-                UserId = NsUserId,
-                Email = NsEmail,
-                UserName = NsEmail,
-                Name = NsName,
-                Roles = rolesMapping
-            }
+            ClaimsMapping = withMapping
+                ? new ThirdPartyClaimsMapping
+                {
+                    UserId = NsUserId,
+                    Email = NsEmail,
+                    UserName = NsEmail,
+                    Name = NsName,
+                    Roles = rolesMapping
+                }
+                : new ThirdPartyClaimsMapping()
         };
 
         if (providerOrganizationId is not null)
