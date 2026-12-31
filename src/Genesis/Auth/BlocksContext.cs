@@ -38,6 +38,12 @@ public sealed record BlocksContext
     /// </summary>
     public const string SESSION_ID_CLAIM = "sid";
 
+    /// <summary>
+    /// Signed claim that marks a token of background work (written by blocks-iam). Only the exact value <c>true</c>
+    /// counts; it is removed from every accepted token of an outside identity provider.
+    /// </summary>
+    public const string BACKGROUND_CLAIM = "blocks_background";
+
 
     private static readonly AsyncLocal<BlocksContext?> _asyncLocalContext = new();
     private static ThreadLocal<bool> _isTestMode = new(() => false);
@@ -64,6 +70,13 @@ public sealed record BlocksContext
     public string ImpersonationSessionId { get; private init; } = string.Empty;
     public string ClientId { get; private init; } = string.Empty;
     public string SessionId { get; private init; } = string.Empty;
+
+    /// <summary>
+    /// True when the signed <see cref="BACKGROUND_CLAIM"/> is exactly <c>true</c>. Set only by
+    /// <see cref="CreateFromClaimsIdentity"/>: not a parameter of <see cref="Create"/> and not sent with messages.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsBackground { get; private init; }
 
     // Thread-safe test mode property
     public static bool IsTestMode
@@ -156,7 +169,10 @@ public sealed record BlocksContext
             impersonationSessionId: claimsIdentity.FindFirst(IMPERSONATION_SESSION_ID_CLAIM)?.Value ?? string.Empty,
             clientId: claimsIdentity.FindFirst(CLIENT_ID_CLAIM)?.Value ?? string.Empty,
             sessionId: claimsIdentity.FindFirst(SESSION_ID_CLAIM)?.Value ?? string.Empty
-        );
+        )
+        {
+            IsBackground = claimsIdentity.FindFirst(BACKGROUND_CLAIM)?.Value == "true",
+        };
     }
 
     public static object CreateSanitizedForTransport(BlocksContext? context)

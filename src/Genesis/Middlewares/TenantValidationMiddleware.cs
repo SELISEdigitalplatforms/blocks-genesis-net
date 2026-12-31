@@ -273,7 +273,14 @@ public class TenantValidationMiddleware
         "token",
         "access_token",
         "refresh_token",
-        "password"
+        "password",
+        // The captcha and MFA values of the API verification check, as headers and as body fields.
+        ApiVerificationConstants.CaptchaTokenHeader,
+        ApiVerificationConstants.MfaIdHeader,
+        ApiVerificationConstants.MfaCodeHeader,
+        ApiVerificationConstants.CaptchaTokenField,
+        ApiVerificationConstants.MfaIdField,
+        ApiVerificationConstants.MfaCodeField
     };
 
     private static Dictionary<string, string> SanitizeDictionary(Dictionary<string, string> source)

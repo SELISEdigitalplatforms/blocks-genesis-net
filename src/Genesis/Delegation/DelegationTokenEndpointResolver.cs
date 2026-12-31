@@ -152,17 +152,23 @@ public sealed class DelegationTokenEndpointResolver : IDelegationTokenEndpointRe
     /// key still works, so an <c>appsettings.json</c> that sets it either way resolves.
     /// </para>
     /// </summary>
-    private string? ResolveSetting(string key)
+    private string? ResolveSetting(string key) => ResolveSetting(_configuration, key);
+
+    /// <summary>
+    /// A setting such as <c>BLOCKS_IAM_BASE_URL</c>: the environment variable, then the <c>FrontendRuntime</c> section,
+    /// then the configuration root. Also used by the API verification check to find blocks-iam.
+    /// </summary>
+    internal static string? ResolveSetting(IConfiguration? configuration, string key)
     {
         var value = Environment.GetEnvironmentVariable(key);
         if (!string.IsNullOrWhiteSpace(value)) return value.Trim();
 
-        if (_configuration is null) return null;
+        if (configuration is null) return null;
 
-        value = _configuration.GetSection(DelegationConstants.FrontendRuntimeSection)[key];
+        value = configuration.GetSection(DelegationConstants.FrontendRuntimeSection)[key];
         if (!string.IsNullOrWhiteSpace(value)) return value.Trim();
 
-        value = _configuration[key];
+        value = configuration[key];
         return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     }
 }
