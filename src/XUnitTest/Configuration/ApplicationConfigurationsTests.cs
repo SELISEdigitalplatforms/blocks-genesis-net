@@ -129,6 +129,7 @@ public class ApplicationConfigurationsTests
         Assert.True(afterControllerMappingCalled);
     }
 
+#pragma warning disable CA1707, CA2007 // same naming and await style as the tests around it
     // C18 of blocks-genesis-net#255: the shared CORS policy lets an allowed origin send the three verification headers.
     [Fact]
     public async Task ConfigureMicroserviceMiddleware_CorsPreflight_AllowsApiVerificationHeaders()
@@ -176,6 +177,8 @@ public class ApplicationConfigurationsTests
 
         await app.StopAsync();
     }
+
+#pragma warning restore CA1707, CA2007
 
     [Fact]
     public void GetAppSettingsFileName_ShouldReturnDefault_WhenEnvironmentIsMissing()

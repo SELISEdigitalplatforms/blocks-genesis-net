@@ -173,6 +173,7 @@ public class ThirdPartyFallbackAcceptanceTests
         Assert.Empty(BlocksContext.CreateFromClaimsIdentity(identity).Roles);
     }
 
+#pragma warning disable CA1707, CA2007 // same naming and await style as the tests around it
     /// <summary>
     /// C9 of the API verification check (blocks-genesis-net#255): after sign-in with an outside provider's token the
     /// background mark is gone and the request carries the note the check reads, so neither the mark nor impersonation
@@ -205,6 +206,8 @@ public class ThirdPartyFallbackAcceptanceTests
             Assert.Empty(identity.FindAll(BlocksContext.ORIGINAL_TENANT_ID_CLAIM).Where(c => c.Value == "root-tenant"));
         }
     }
+
+#pragma warning restore CA1707, CA2007
 
     private static async Task<MessageReceivedContext> RunMessageReceivedAsync(
         string? providerOrganizationId = null,

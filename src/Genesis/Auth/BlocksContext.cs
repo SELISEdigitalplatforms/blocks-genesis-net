@@ -42,7 +42,9 @@ public sealed record BlocksContext
     /// Signed claim that marks a token of background work (written by blocks-iam). Only the exact value <c>true</c>
     /// counts; it is removed from every accepted token of an outside identity provider.
     /// </summary>
+#pragma warning disable CA1707 // Named like the other claim constants of this type (spec 6.9).
     public const string BACKGROUND_CLAIM = "blocks_background";
+#pragma warning restore CA1707
 
 
     private static readonly AsyncLocal<BlocksContext?> _asyncLocalContext = new();

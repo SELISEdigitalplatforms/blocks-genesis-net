@@ -142,6 +142,7 @@ public class TenantValidationMiddlewareTests
         Assert.Equal("chunk-1chunk-2", responseBody);
     }
 
+#pragma warning disable CA1707, CA2007 // same naming and await style as the tests around it
     // C16 of blocks-genesis-net#255: the captcha and MFA values never reach the trace, as headers or as query values.
     [Fact]
     public async Task InvokeAsync_RedactsApiVerificationValues_InTheTrace()
@@ -188,6 +189,8 @@ public class TenantValidationMiddlewareTests
             BlocksContext.IsTestMode = originalTestMode;
         }
     }
+
+#pragma warning restore CA1707, CA2007
 
     private static DefaultHttpContext CreateHttpContext(string host)
     {

@@ -46,6 +46,7 @@ public class BlocksContextTests : IDisposable
         Assert.Equal(string.Empty, context.ClientId);
     }
 
+#pragma warning disable CA1707, CA2007 // same naming and await style as the tests around it
     // The background mark (blocks-genesis-net#255): only the exact claim value "true" counts.
     [Theory]
     [InlineData("true", true)]
@@ -80,6 +81,8 @@ public class BlocksContextTests : IDisposable
         Assert.DoesNotContain("IsBackground", JsonSerializer.Serialize(BlocksContext.CreateSanitizedForTransport(marked)), StringComparison.Ordinal);
         Assert.Equal("blocks_background", BlocksContext.BACKGROUND_CLAIM);
     }
+
+#pragma warning restore CA1707, CA2007
 
     [Fact]
     public void CreateFromClaimsIdentity_ShouldReadClientId_ForClientCredentialToken()

@@ -72,6 +72,7 @@ public class OsEntitiesTests
     [MemberData(nameof(CatalogClasses))]
     public void CatalogEntity_NameBaseAndIgnoreExtraElements(string cls) => EntityAssertions.CatalogEntity(cls);
 
+#pragma warning disable CA1707, CA2007 // same naming and await style as the tests around it
     // blocks-genesis-net#255 spec 6.2: the stored field names, unknown fields ignored, absent flags false.
     [Fact]
     public void ApiVerificationRule_StoredFieldNames_UnknownIgnored_AbsentFalse()
@@ -98,6 +99,8 @@ public class OsEntitiesTests
     [InlineData(null, "")]
     public void ApiVerificationRule_KeyOf_TrimmedLowerInvariant(string? name, string expected) =>
         Assert.Equal(expected, Blocks.Genesis.Entities.Os.ApiVerificationRule.KeyOf(name));
+
+#pragma warning restore CA1707, CA2007
 
     [Fact]
     public void MailServerConfiguration_NullSnsFlag_ReadsAsFalse()
