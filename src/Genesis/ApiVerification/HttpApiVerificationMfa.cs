@@ -11,26 +11,30 @@ namespace Blocks.Genesis;
 /// A failure the check answers with <c>503 verification_unavailable</c>; <see cref="Reason"/> is a fixed word for the log
 /// line and never holds a value of the request.
 /// </summary>
-internal sealed class ApiVerificationUnavailableException : Exception
+public sealed class ApiVerificationUnavailableException : Exception
 {
+    /// <summary>Creates the failure with the fixed word for the log line.</summary>
     public ApiVerificationUnavailableException(string reason)
         : base("API verification unavailable: " + reason)
     {
         Reason = reason;
     }
 
+    /// <summary>Creates the failure with the reason <c>error</c>.</summary>
     public ApiVerificationUnavailableException()
         : this("error")
     {
     }
 
+    /// <summary>Creates the failure with the reason <c>error</c> and keeps the cause.</summary>
     public ApiVerificationUnavailableException(string message, Exception innerException)
         : base(message, innerException)
     {
         Reason = "error";
     }
 
-    public string Reason { get; } = "error";
+    /// <summary>The fixed word for the log line.</summary>
+    public string Reason { get; }
 }
 
 /// <summary>
@@ -42,6 +46,8 @@ internal sealed class ApiVerificationUnavailableException : Exception
 internal sealed class HttpApiVerificationMfa : IApiVerificationMfa
 {
     internal const string HttpClientName = "Blocks.ApiVerification.Mfa";
+
+    private const string UnexpectedAnswer = "iam_answer";
 
     private static readonly MediaTypeHeaderValue JsonMediaType = new("application/json");
 
@@ -65,7 +71,7 @@ internal sealed class HttpApiVerificationMfa : IApiVerificationMfa
             return usable.GetBoolean();
         }
 
-        throw new ApiVerificationUnavailableException("iam_answer");
+        throw new ApiVerificationUnavailableException(UnexpectedAnswer);
     }
 
     public async Task<ApiVerificationMfaResult> VerifyAsync(string mfaId, string code, CancellationToken cancellationToken)
@@ -86,7 +92,7 @@ internal sealed class HttpApiVerificationMfa : IApiVerificationMfa
             }
         }
 
-        throw new ApiVerificationUnavailableException("iam_answer");
+        throw new ApiVerificationUnavailableException(UnexpectedAnswer);
     }
 
     private async Task<JsonDocument> SendAsync(HttpMethod method, string path, HttpContent? content, CancellationToken cancellationToken)
@@ -94,7 +100,7 @@ internal sealed class HttpApiVerificationMfa : IApiVerificationMfa
         var context = _httpContextAccessor.HttpContext ?? throw new ApiVerificationUnavailableException("no_request");
 
         var baseUrl = DelegationTokenEndpointResolver.ResolveSetting(_configuration, DelegationConstants.IamBaseUrlKey);
-        if (string.IsNullOrWhiteSpace(baseUrl) || !Uri.TryCreate(baseUrl.TrimEnd('/') + "/" + path, UriKind.Absolute, out var address))
+        if (string.IsNullOrWhiteSpace(baseUrl) || !Uri.TryCreate(string.Join('/', baseUrl.TrimEnd('/'), path), UriKind.Absolute, out var address))
         {
             throw new ApiVerificationUnavailableException("no_iam_address");
         }
@@ -135,13 +141,13 @@ internal sealed class HttpApiVerificationMfa : IApiVerificationMfa
         }
         catch (JsonException)
         {
-            throw new ApiVerificationUnavailableException("iam_answer");
+            throw new ApiVerificationUnavailableException(UnexpectedAnswer);
         }
 
         if (document.RootElement.ValueKind != JsonValueKind.Object)
         {
             document.Dispose();
-            throw new ApiVerificationUnavailableException("iam_answer");
+            throw new ApiVerificationUnavailableException(UnexpectedAnswer);
         }
 
         return document;

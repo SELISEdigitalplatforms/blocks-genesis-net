@@ -152,7 +152,8 @@ internal sealed record ApiVerificationValues(string? CaptchaToken, string? MfaId
     private static bool IsField(string name) =>
         name is ApiVerificationConstants.CaptchaTokenField or ApiVerificationConstants.MfaIdField or ApiVerificationConstants.MfaCodeField;
 
-    private static string? Clean(StringValues value) => Clean(value.Count == 1 ? value[0] : value.Count == 0 ? null : value.ToString());
+    // No value gives an empty string and several are joined with commas.
+    private static string? Clean(StringValues value) => Clean(value.ToString());
 
     private static string? Clean(string? value)
     {
