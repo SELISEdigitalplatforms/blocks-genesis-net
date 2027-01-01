@@ -187,6 +187,9 @@ internal sealed class ApiVerificationMiddleware
             return;
         }
 
+        // The budget's timer is not kept running through MFA and the API.
+        budget?.Dispose();
+
         if (rule.RequireMfa && !await VerifyMfaAsync(call, values.MfaId!, values.MfaCode!, userId).ConfigureAwait(false))
         {
             return;
