@@ -13,6 +13,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using MongoDB.Bson;
 using Moq;
 using System.Net;
 using System.Reflection;
@@ -595,6 +596,385 @@ public class ApiVerificationPipelineTests
         }
     }
 
+    // ---- reCAPTCHA v3 (blocks-genesis-net#259, spec 6.5 and 6.6) ----
+
+    private const string V3Fields = ",\"CaptchaVersion\":\"v3\",\"CaptchaSiteKey\":\"example-site-key\",\"CaptchaAction\":\"";
+
+    // v3 on (site key example-site-key, threshold 0.5). Google answers the good token with the score and action given,
+    // and any other token like a v2 token: success false.
+    private static AvHost WithV3(AvHost host, double score = 0.9, string action = "os_example_captcha", BsonValue? threshold = null)
+    {
+        host.CaptchaStore.AddV3Row("v3-1", FakeCaptchaStore.V3Row(threshold: threshold));
+        host.Provider.Respond = async (request, ct) =>
+        {
+            lock (host.Order) { host.Order.Add("captcha"); }
+            var form = request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(ct);
+            return RecordingHandler.Json(HttpStatusCode.OK, form.Contains("response=" + ApiVerificationKit.GoodCaptcha, StringComparison.Ordinal)
+                ? ApiVerificationKit.V3Answer(score, action)
+                : "{\"success\":false,\"error-codes\":[\"invalid-input-response\"]}");
+        };
+        return host;
+    }
+
+    internal static async Task AssertV3Fields(HttpResponseMessage response, string? action)
+    {
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var errors = document.RootElement.GetProperty("Errors");
+        if (action is null)
+        {
+            Assert.False(errors.TryGetProperty("CaptchaVersion", out _));
+            Assert.False(errors.TryGetProperty("CaptchaSiteKey", out _));
+            Assert.False(errors.TryGetProperty("CaptchaAction", out _));
+            return;
+        }
+
+        // After RequiredChecks, in this order.
+        Assert.Equal(["Message", "Code", "RequiredChecks", "CaptchaVersion", "CaptchaSiteKey", "CaptchaAction"], errors.EnumerateObject().Select(p => p.Name));
+        Assert.Equal("v3", errors.GetProperty("CaptchaVersion").GetString());
+        Assert.Equal("example-site-key", errors.GetProperty("CaptchaSiteKey").GetString());
+        Assert.Equal(action, errors.GetProperty("CaptchaAction").GetString());
+    }
+
+    // Example 1, H7 and P3: no token, the exact body with the three fields; no secret request and no call to Google.
+    [Fact]
+    public async Task V3_Example1_NoToken_403_ExactBody_NoSecretNoCall()
+    {
+        await using var host = WithV3(await AvHost.StartAsync());
+
+        var response = await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User, body: "{}");
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Equal(
+            "{\"Errors\":{\"Message\":\"Forbidden: Verification_Required\",\"Code\":\"verification_required\",\"RequiredChecks\":\"captcha\"" + V3Fields + "os_example_captcha\"},\"IsSuccess\":false}",
+            await response.Content.ReadAsStringAsync());
+        Assert.Equal(0, host.Secret.Calls);
+        Assert.Empty(host.Provider.Requests);
+        Assert.Equal(1, host.CaptchaStore.V3Reads);
+        Assert.Equal(0, host.CaptchaStore.RowReads);
+        Assert.False(host.Probe.Ran);
+    }
+
+    // Example 2, H3 and P4: passed; one secret request, one call, no read of today's configuration.
+    [Fact]
+    public async Task V3_Example2_Passed_Runs()
+    {
+        await using var host = WithV3(await AvHost.StartAsync(), score: 0.5, action: "OS_example_captcha");
+
+        var response = await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User, GoodCaptcha);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(host.Probe.Ran);
+        Assert.Equal(1, host.Secret.Calls);
+        Assert.Single(host.Provider.Requests);
+        Assert.Equal(0, host.CaptchaStore.RowReads);
+        Assert.Equal(0, host.CaptchaStore.OlderReads);
+        Assert.Equal(1, host.CaptchaStore.V3Reads);
+    }
+
+    // Example 3, C1 and C11: low score; the three fields and nothing else (no score, threshold, reason or secret ID).
+    [Fact]
+    public async Task V3_Example3_LowScore_403CaptchaInvalid_WithFieldsOnly()
+    {
+        await using var host = WithV3(await AvHost.StartAsync(), score: 0.49);
+
+        var response = await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User, GoodCaptcha);
+
+        Assert.Equal(
+            "{\"Errors\":{\"Message\":\"Forbidden: Verification_Required\",\"Code\":\"captcha_invalid\",\"RequiredChecks\":\"captcha\"" + V3Fields + "os_example_captcha\"},\"IsSuccess\":false}",
+            await response.Content.ReadAsStringAsync());
+        Assert.False(host.Probe.Ran);
+    }
+
+    // Example 4, C4, C3: a v2 token (success false) and a wrong action are captcha_invalid with the three fields.
+    [Fact]
+    public async Task V3_Example4And5_ProviderRejectedOrWrongAction_403WithFields()
+    {
+        await using var host = WithV3(await AvHost.StartAsync());
+
+        var rejected = await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User,
+            new Dictionary<string, string> { [ApiVerificationConstants.CaptchaTokenHeader] = "v2-token" });
+        await AssertRefusal(rejected, HttpStatusCode.Forbidden, "captcha_invalid", "captcha");
+        await AssertV3Fields(rejected, "os_example_captcha");
+
+        host.Provider.Respond = (_, _) => Task.FromResult(RecordingHandler.Json(HttpStatusCode.OK, "{\"success\":false,\"error-codes\":[\"invalid-input-response\"]}"));
+        var providerRejected = await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User, GoodCaptcha);
+        await AssertRefusal(providerRejected, HttpStatusCode.Forbidden, "captcha_invalid", "captcha");
+        await AssertV3Fields(providerRejected, "os_example_captcha");
+        Assert.False(host.Probe.Ran);
+    }
+
+    // Example 6, C5, C7: enabled without a threshold and a complete v2 configuration: 503 without the fields, with or without a token.
+    [Fact]
+    public async Task V3_Example6_Incomplete_503_WithOrWithoutToken_V2NotRead()
+    {
+        await using var host = await AvHost.StartAsync();
+        var row = FakeCaptchaStore.V3Row();
+        row.Remove("Threshold");
+        host.CaptchaStore.AddV3Row("v3-1", row);
+
+        foreach (var headers in new[] { null, GoodCaptcha })
+        {
+            var response = await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User, headers);
+            await AssertRefusal(response, HttpStatusCode.ServiceUnavailable, "verification_unavailable", "captcha");
+            await AssertV3Fields(response, null);
+        }
+
+        Assert.Equal(0, host.CaptchaStore.RowReads);
+        Assert.Equal(0, host.CaptchaStore.OlderReads);
+        Assert.Equal(0, host.Secret.Calls);
+        Assert.Empty(host.Provider.Requests);
+        Assert.False(host.Probe.Ran);
+    }
+
+    // C6: damaged or unreadable settings are 503 without the fields, also without a token; MFA is not asked.
+    [Theory]
+    [InlineData("damaged")]
+    [InlineData("read_failed")]
+    [InlineData("damaged_off")]
+    public async Task V3_DamagedOrUnreadable_503_NoToken(string kind)
+    {
+        await using var host = await AvHost.StartAsync();
+        if (kind == "read_failed")
+        {
+            host.CaptchaStore.V3Failure = new TimeoutException("db");
+        }
+        else
+        {
+            var row = FakeCaptchaStore.V3Row(enabled: kind == "damaged");
+            row["Threshold"] = "high";
+            host.CaptchaStore.AddV3Row("v3-1", row);
+        }
+
+        var response = await host.SendAsync(HttpMethod.Post, "/api/av-test/delete", User);
+
+        await AssertRefusal(response, HttpStatusCode.ServiceUnavailable, "verification_unavailable", "captcha, mfa");
+        await AssertV3Fields(response, null);
+        Assert.Empty(host.Order);
+        Assert.Equal(0, host.CaptchaStore.RowReads);
+    }
+
+    // Example 7, H12: captcha and MFA: v3 first, then MFA, then the API.
+    [Fact]
+    public async Task V3_H12_CaptchaThenMfaThenApi()
+    {
+        await using var host = WithV3(await AvHost.StartAsync(), action: "os_example_delete");
+        const string body = "{\"blocksMfaId\":\"c1\",\"blocksMfaCode\":\"012345\"}";
+
+        var response = await host.SendAsync(HttpMethod.Post, "/api/av-test/delete", User, GoodCaptcha, body);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(["captcha", "mfa-verify:c1:012345"], host.Order);
+        Assert.Equal(body, host.Probe.Body);
+    }
+
+    // Example 7 and C9: the three fields on every code of a rule that requires captcha.
+    [Theory]
+    [InlineData(ApiVerificationMfaResult.Invalid, "mfa_invalid")]
+    [InlineData(ApiVerificationMfaResult.SetupRequired, "mfa_setup_required")]
+    [InlineData(ApiVerificationMfaResult.Locked, "mfa_locked")]
+    public async Task V3_C9_MfaRefusals_CarryTheFields(ApiVerificationMfaResult result, string code)
+    {
+        await using var host = WithV3(await AvHost.StartAsync(), action: "os_example_delete");
+        host.Mfa.Result = result;
+
+        var response = await host.SendAsync(HttpMethod.Post, "/api/av-test/delete", User, AllHeaders);
+
+        await AssertRefusal(response, HttpStatusCode.Forbidden, code, "captcha, mfa");
+        await AssertV3Fields(response, "os_example_delete");
+        Assert.Equal(1, host.CaptchaStore.V3Reads);
+    }
+
+    // C9, A3, C14: MFA values missing: verification_required and mfa_setup_required carry the fields; one settings read.
+    [Theory]
+    [InlineData(true, "verification_required")]
+    [InlineData(false, "mfa_setup_required")]
+    public async Task V3_C9_MissingMfaValues_CarryTheFields_OneRead(bool usable, string code)
+    {
+        await using var host = WithV3(await AvHost.StartAsync(), action: "os_example_delete");
+        host.Mfa.Usable = usable;
+
+        var response = await host.SendAsync(HttpMethod.Post, "/api/av-test/delete", User, GoodCaptcha);
+
+        await AssertRefusal(response, HttpStatusCode.Forbidden, code, "captcha, mfa");
+        await AssertV3Fields(response, "os_example_delete");
+        Assert.Equal(["mfa-status"], host.Order);
+        Assert.Equal(1, host.CaptchaStore.V3Reads);
+    }
+
+    // C13: a rejected v3 captcha does not contact MFA.
+    [Fact]
+    public async Task V3_C13_Rejected_MfaNotContacted()
+    {
+        await using var host = WithV3(await AvHost.StartAsync(), score: 0.1, action: "os_example_delete");
+
+        var response = await host.SendAsync(HttpMethod.Post, "/api/av-test/delete", User, AllHeaders);
+
+        await AssertRefusal(response, HttpStatusCode.Forbidden, "captcha_invalid", "captcha, mfa");
+        await AssertV3Fields(response, "os_example_delete");
+        Assert.Equal(["captcha"], host.Order);
+    }
+
+    // C10: none of the fields on a 503 (Google or MFA is the cause), user_required and background_not_allowed.
+    [Fact]
+    public async Task V3_C10_NoFieldsOn503AndExemptionRefusals()
+    {
+        await using var host = WithV3(await AvHost.StartAsync());
+
+        host.Provider.Respond = (_, _) => Task.FromResult(RecordingHandler.Json(HttpStatusCode.InternalServerError, "{}"));
+        var providerDown = await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User, GoodCaptcha);
+        await AssertRefusal(providerDown, HttpStatusCode.ServiceUnavailable, "verification_unavailable", "captcha");
+        await AssertV3Fields(providerDown, null);
+
+        host.CaptchaStore.V3Rows.Clear();
+        WithV3(host, action: "os_example_delete");
+        host.Mfa.Failure = new InvalidOperationException("iam down");
+        var mfaDown = await host.SendAsync(HttpMethod.Post, "/api/av-test/delete", User, AllHeaders);
+        await AssertRefusal(mfaDown, HttpStatusCode.ServiceUnavailable, "verification_unavailable", "captcha, mfa");
+        await AssertV3Fields(mfaDown, null);
+
+        var userless = await host.SendAsync(HttpMethod.Post, "/api/av-test/delete", ClientToken, AllHeaders);
+        await AssertRefusal(userless, HttpStatusCode.Forbidden, "user_required", requiredChecks: null);
+        await AssertV3Fields(userless, null);
+
+        var background = await host.SendAsync(HttpMethod.Post, "/api/av-test/delete", User + ";blocks_background=true", AllHeaders);
+        await AssertRefusal(background, HttpStatusCode.Forbidden, "background_not_allowed", requiredChecks: null);
+        await AssertV3Fields(background, null);
+    }
+
+    // C10, C15, P1: an MFA-only rule: no field and no settings read.
+    [Fact]
+    public async Task V3_MfaOnlyRule_NoFields_NoSettingsRead()
+    {
+        await using var host = WithV3(await AvHost.StartAsync());
+
+        var missing = await host.SendAsync(HttpMethod.Post, "/api/av-test/mfa", User);
+        await AssertRefusal(missing, HttpStatusCode.Forbidden, "verification_required", "mfa");
+        await AssertV3Fields(missing, null);
+
+        host.Mfa.Result = ApiVerificationMfaResult.Locked;
+        var locked = await host.SendAsync(HttpMethod.Post, "/api/av-test/mfa", User, AllHeaders);
+        await AssertRefusal(locked, HttpStatusCode.Forbidden, "mfa_locked", "mfa");
+        await AssertV3Fields(locked, null);
+
+        Assert.Equal(0, host.CaptchaStore.V3Reads);
+    }
+
+    // C15, P1: no rule, exempt calls and a public API whose rule also needs MFA read no settings.
+    [Fact]
+    public async Task V3_C15_NoRuleOrExempt_NoSettingsRead()
+    {
+        await using var host = WithV3(await AvHost.StartAsync());
+
+        Assert.Equal(HttpStatusCode.OK, (await host.SendAsync(HttpMethod.Post, "/api/av-test/norule", User)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await host.SendAsync(HttpMethod.Post, "/api/av-test/delete", RootImpersonation)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await host.SendAsync(HttpMethod.Post, "/api/av-test/userless", ClientToken)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await host.SendAsync(HttpMethod.Post, "/api/av-test/background", User + ";blocks_background=true")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await host.SendAsync(HttpMethod.Post, "/api/av-test/unnamed", User)).StatusCode);
+        await AssertRefusal(await host.SendAsync(HttpMethod.Post, "/api/av-test/public-mfa", null, AllHeaders),
+            HttpStatusCode.ServiceUnavailable, "verification_unavailable", "captcha, mfa");
+
+        Assert.Equal(0, host.CaptchaStore.V3Reads);
+        Assert.Empty(host.Order);
+    }
+
+    // H11: the token in the header or in the body field.
+    [Fact]
+    public async Task V3_H11_TokenInHeaderOrBodyField()
+    {
+        await using var host = WithV3(await AvHost.StartAsync());
+
+        Assert.Equal(HttpStatusCode.OK, (await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User, GoodCaptcha)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User,
+            body: "{\"blocksCaptchaToken\":\"" + ApiVerificationKit.GoodCaptcha + "\"}")).StatusCode);
+        Assert.Equal(2, host.Provider.Requests.Count);
+        Assert.All(host.Provider.Requests, r => Assert.EndsWith("&response=" + ApiVerificationKit.GoodCaptcha, r.Body, StringComparison.Ordinal));
+    }
+
+    // H13: a public API with a captcha rule requires the v3 token from every caller.
+    [Theory]
+    [InlineData(null)]
+    [InlineData(RootImpersonation)]
+    [InlineData(ClientToken + ";blocks_background=true")]
+    public async Task V3_H13_PublicApi_V3TokenFromEveryCaller(string? identity)
+    {
+        await using var host = WithV3(await AvHost.StartAsync(), action: "os_example_public");
+
+        var refused = await host.SendAsync(HttpMethod.Post, "/api/av-test/public", identity);
+        await AssertRefusal(refused, HttpStatusCode.Forbidden, "verification_required", "captcha");
+        await AssertV3Fields(refused, "os_example_public");
+
+        var passed = await host.SendAsync(HttpMethod.Post, "/api/av-test/public", identity, GoodCaptcha);
+        Assert.Equal(HttpStatusCode.OK, passed.StatusCode);
+    }
+
+    // 6.5 step 3: a token over 8,192 characters is captcha_invalid with the fields and is not sent on.
+    [Fact]
+    public async Task V3_TokenTooLong_CaptchaInvalid_WithFields_NotSent()
+    {
+        await using var host = WithV3(await AvHost.StartAsync());
+
+        var response = await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User,
+            new Dictionary<string, string> { [ApiVerificationConstants.CaptchaTokenHeader] = new string('t', ApiVerificationConstants.MaxCaptchaTokenLength + 1) });
+
+        await AssertRefusal(response, HttpStatusCode.Forbidden, "captcha_invalid", "captcha");
+        await AssertV3Fields(response, "os_example_captcha");
+        Assert.Empty(host.Provider.Requests);
+        Assert.Equal(0, host.Secret.Calls);
+    }
+
+    // Example 8 and H2: v3 switched off: today's check and today's bodies, byte for byte.
+    [Fact]
+    public async Task V3_Example8_Off_TodaysCheckAndBodies()
+    {
+        await using var host = await AvHost.StartAsync();
+        host.CaptchaStore.AddV3Row("v3-1", FakeCaptchaStore.V3Row(enabled: false));
+
+        var response = await host.SendAsync(HttpMethod.Post, "/api/av-test/delete", User, body: "{}");
+        Assert.Equal(
+            "{\"Errors\":{\"Message\":\"Forbidden: Verification_Required\",\"Code\":\"verification_required\",\"RequiredChecks\":\"captcha, mfa\"},\"IsSuccess\":false}",
+            await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(HttpStatusCode.OK, (await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User, GoodCaptcha)).StatusCode);
+        Assert.Equal(1, host.CaptchaStore.RowReads);
+        Assert.Equal(2, host.CaptchaStore.V3Reads);
+    }
+
+    // H8: switched on, changed and deleted between calls: followed from the next call.
+    [Fact]
+    public async Task V3_H8_SettingsFollowedFromTheNextCall()
+    {
+        await using var host = await AvHost.StartAsync();
+        await AssertV3Fields(await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User), null);
+
+        WithV3(host);
+        await AssertV3Fields(await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User), "os_example_captcha");
+
+        host.CaptchaStore.V3Rows[0].Value = FakeCaptchaStore.V3Row(siteKey: "changed-key");
+        var changed = await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User);
+        Assert.Contains("\"CaptchaSiteKey\":\"changed-key\"", await changed.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        host.CaptchaStore.V3Rows.Clear();
+        await AssertV3Fields(await host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User), null);
+        Assert.Equal(4, host.CaptchaStore.V3Reads);
+    }
+
+    // P5: a slow settings read counts into the 5 seconds; then 503 without the fields.
+    [Fact]
+    public async Task V3_P5_SlowSettingsRead_503()
+    {
+        await using var host = WithV3(await AvHost.StartAsync());
+        host.CaptchaStore.V3Gate = new TaskCompletionSource().Task;
+
+        var call = host.SendAsync(HttpMethod.Post, "/api/av-test/captcha", User, GoodCaptcha);
+        await WaitUntil(() => host.CaptchaStore.V3Reads == 1);
+        host.Clock.Advance(TimeSpan.FromSeconds(5));
+        var response = await call;
+
+        await AssertRefusal(response, HttpStatusCode.ServiceUnavailable, "verification_unavailable", "captcha");
+        await AssertV3Fields(response, null);
+        Assert.Empty(host.Provider.Requests);
+    }
+
     internal static async Task AssertRefusal(HttpResponseMessage response, HttpStatusCode status, string code, string? requiredChecks)
     {
         Assert.Equal(status, response.StatusCode);
@@ -656,6 +1036,8 @@ public class ApiVerificationPipelineTests
         public ManualClock Clock { get; private init; } = null!;
 
         public CaptchaSecretState Secret { get; private init; } = null!;
+
+        public FakeCaptchaStore CaptchaStore { get; private init; } = null!;
 
         public AvProbe Probe => _app.Services.GetRequiredService<AvProbe>();
 
@@ -776,6 +1158,7 @@ public class ApiVerificationPipelineTests
                 Logs = logs,
                 Clock = clock,
                 Secret = secret,
+                CaptchaStore = captchaStore,
             };
         }
 
