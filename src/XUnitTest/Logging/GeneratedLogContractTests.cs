@@ -61,7 +61,7 @@ public class GeneratedLogContractTests
         if (type == typeof(string)) return "value";
         if (type == typeof(int)) return 1;
         if (type == typeof(long)) return 2L;
-        if (type == typeof(double)) return 1.5d;
+        if (type == typeof(double) || type == typeof(double?)) return 1.5d;
         if (type == typeof(bool)) return true;
         if (type.IsEnum) return Enum.GetValues(type).GetValue(0);
         if (type == typeof(TimeSpan)) return TimeSpan.FromSeconds(1);

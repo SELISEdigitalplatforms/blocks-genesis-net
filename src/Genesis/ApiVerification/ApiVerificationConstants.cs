@@ -70,6 +70,22 @@ public static class ApiVerificationConstants
     /// <summary>Key of the captcha configuration rows in the environment's key/value store.</summary>
     public const string CaptchaConfigurationKey = "captcha";
 
+    /// <summary>Key of the reCAPTCHA v3 settings row in the environment's key/value store.</summary>
+    public const string CaptchaV3ConfigurationKey = "captcha-v3";
+
+    /// <summary>403 field, when v3 is on and the rule requires the captcha: the captcha version the app must send.</summary>
+    public const string CaptchaVersionField = "CaptchaVersion";
+
+    /// <summary>403 field, when v3 is on and the rule requires the captcha: the v3 site key.</summary>
+    public const string CaptchaSiteKeyField = "CaptchaSiteKey";
+
+    /// <summary>403 field, when v3 is on and the rule requires the captcha: the action of the called API
+    /// (<c>ApiVerificationRule.CaptchaActionOf</c>).</summary>
+    public const string CaptchaActionField = "CaptchaAction";
+
+    /// <summary>Value of <see cref="CaptchaVersionField"/> for reCAPTCHA v3.</summary>
+    public const string CaptchaVersionV3 = "v3";
+
     /// <summary>Path, under <c>BLOCKS_IAM_BASE_URL</c>, of the MFA status request.</summary>
     public const string MfaStatusPath = "api/mfa/api-verification/status";
 

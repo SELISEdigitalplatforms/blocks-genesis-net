@@ -27,4 +27,10 @@ internal static partial class ApiVerificationLog
     [LoggerMessage(EventId = 8404, Level = LogLevel.Information,
         Message = "API verification is on. Rules are read for Service={Service}")]
     public static partial void Started(ILogger logger, string service);
+
+    /// <summary>A completed reCAPTCHA v3 check: <paramref name="result"/> <c>passed</c> or <c>rejected</c>, a fixed reason and
+    /// Google's score when the answer had a numeric one.</summary>
+    [LoggerMessage(EventId = 8405, Level = LogLevel.Information,
+        Message = "API verification captcha v3 checked: {ApiName}. TenantId={TenantId} Result={Result} Reason={Reason} Score={Score}")]
+    public static partial void CaptchaV3Checked(ILogger logger, string apiName, string tenantId, string result, string reason, double? score);
 }

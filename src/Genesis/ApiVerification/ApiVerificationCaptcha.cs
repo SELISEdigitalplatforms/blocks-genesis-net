@@ -13,14 +13,52 @@ internal enum CaptchaOutcome
     Unavailable = 2,
 }
 
-/// <summary>The captcha answer; <see cref="Reason"/> is a fixed word for the 503 log line.</summary>
-internal readonly record struct CaptchaResult(CaptchaOutcome Outcome, string Reason)
+/// <summary>
+/// The captcha answer; <see cref="Reason"/> is a fixed word for the log line. A v3 check also carries Google's
+/// <see cref="Score"/> when the answer had a numeric one (spec 6.7 of blocks-genesis-net#259).
+/// </summary>
+internal readonly record struct CaptchaResult(CaptchaOutcome Outcome, string Reason, double? Score = null)
 {
     public static CaptchaResult Passed { get; } = new(CaptchaOutcome.Passed, "passed");
 
     public static CaptchaResult Invalid { get; } = new(CaptchaOutcome.Invalid, "invalid");
 
     public static CaptchaResult Unavailable(string reason) => new(CaptchaOutcome.Unavailable, reason);
+
+    public static CaptchaResult PassedWith(double score) => new(CaptchaOutcome.Passed, "passed", score);
+
+    public static CaptchaResult Rejected(string reason, double? score) => new(CaptchaOutcome.Invalid, reason, score);
+}
+
+/// <summary>Usable reCAPTCHA v3 settings of an environment (key <c>captcha-v3</c>).</summary>
+internal sealed record CaptchaV3Settings(string SiteKey, string SecretId, double Threshold);
+
+/// <summary>
+/// The v3 settings read: <see cref="Settings"/> when v3 is on, <see cref="Failure"/> (a fixed 503 reason) when the
+/// settings cannot be used, neither when v3 is off.
+/// </summary>
+internal readonly record struct CaptchaV3Read(CaptchaV3Settings? Settings, string? Failure)
+{
+    public static CaptchaV3Read Off { get; } = new(null, null);
+
+    public static CaptchaV3Read On(CaptchaV3Settings settings) => new(settings, null);
+
+    public static CaptchaV3Read Unusable(string reason) => new(null, reason);
+}
+
+/// <summary>
+/// The 5 seconds that the v3 settings read and the captcha check of one call share (spec P5 of
+/// blocks-genesis-net#259). The clock starts when the budget is created.
+/// </summary>
+internal sealed class CaptchaBudget : IDisposable
+{
+    private readonly CancellationTokenSource _timeout;
+
+    internal CaptchaBudget(TimeSpan limit, TimeProvider timeProvider) => _timeout = new CancellationTokenSource(limit, timeProvider);
+
+    public CancellationToken Token => _timeout.Token;
+
+    public void Dispose() => _timeout.Dispose();
 }
 
 /// <summary>Where the captcha configuration of the current environment is read from.</summary>
@@ -31,6 +69,9 @@ internal interface IApiVerificationCaptchaStore
 
     /// <summary>The older <c>Secrets</c> document with <c>SecretKey</c> = <c>captcha</c>, or null.</summary>
     Task<Secret?> ReadOlderDocumentAsync(string tenantId, CancellationToken cancellationToken);
+
+    /// <summary>Every <c>captcha-v3</c> row of the environment, also a row whose value is null.</summary>
+    Task<IReadOnlyList<KeyValueEntry>> ReadV3RowsAsync(string tenantId, CancellationToken cancellationToken);
 }
 
 internal sealed class ApiVerificationCaptchaStore : IApiVerificationCaptchaStore
@@ -55,6 +96,13 @@ internal sealed class ApiVerificationCaptchaStore : IApiVerificationCaptchaStore
             .Find(Builders<Secret>.Filter.Eq(s => s.SecretKey, ApiVerificationConstants.CaptchaConfigurationKey))
             .FirstOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false);
+
+    // Read directly, not through IKeyValueStore: GetAllAsync leaves out a row whose value is null, which must count as damaged.
+    public async Task<IReadOnlyList<KeyValueEntry>> ReadV3RowsAsync(string tenantId, CancellationToken cancellationToken) =>
+        await _dbContextProvider.GetCollection<KeyValueEntry>(tenantId, MongoKeyValueStore.CollectionName)
+            .Find(Builders<KeyValueEntry>.Filter.Eq(e => e.Key, ApiVerificationConstants.CaptchaV3ConfigurationKey))
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
 }
 
 /// <summary>
@@ -67,6 +115,7 @@ internal sealed class ApiVerificationCaptcha
     internal static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
     internal static readonly Uri RecaptchaAddress = new("https://www.google.com/recaptcha/api/siteverify");
     internal static readonly Uri HcaptchaAddress = new("https://api.hcaptcha.com/siteverify");
+    private const string UnexpectedProviderAnswer = "provider_answer";
 
     private readonly IApiVerificationCaptchaStore _store;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -79,9 +128,12 @@ internal sealed class ApiVerificationCaptcha
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
     }
 
+    /// <summary>Starts the 5 seconds that the v3 settings read and the check of one call share.</summary>
+    public CaptchaBudget StartBudget() => new(Timeout, _timeProvider);
+
     /// <summary>
-    /// Configuration, secret and provider call together get 5 seconds. Only a cancellation of
-    /// <paramref name="requestAborted"/> is thrown; every other failure is <see cref="CaptchaOutcome.Unavailable"/>.
+    /// Today's check alone, with its own 5 seconds. Only a cancellation of <paramref name="requestAborted"/> is thrown;
+    /// every other failure is <see cref="CaptchaOutcome.Unavailable"/>.
     /// </summary>
     public async Task<CaptchaResult> VerifyAsync(
         string tenantId,
@@ -89,21 +141,117 @@ internal sealed class ApiVerificationCaptcha
         IApiVerificationCaptchaSecret? secretSource,
         CancellationToken requestAborted)
     {
-        using var timeout = new CancellationTokenSource(Timeout, _timeProvider);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, requestAborted);
+        using var budget = StartBudget();
+        return await VerifyAsync(tenantId, token, v3: null, action: string.Empty, secretSource, budget, requestAborted).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// v3 when <paramref name="v3"/> is given (spec 6.4 of blocks-genesis-net#259; today's configuration is not read),
+    /// otherwise today's check. Secret and provider call share <paramref name="budget"/> with the settings read. Only a
+    /// cancellation of <paramref name="requestAborted"/> is thrown; every other failure is <see cref="CaptchaOutcome.Unavailable"/>.
+    /// </summary>
+    public async Task<CaptchaResult> VerifyAsync(
+        string tenantId,
+        string token,
+        CaptchaV3Settings? v3,
+        string action,
+        IApiVerificationCaptchaSecret? secretSource,
+        CaptchaBudget budget,
+        CancellationToken requestAborted)
+    {
+        ArgumentNullException.ThrowIfNull(budget);
+
         try
         {
-            return await VerifyCoreAsync(tenantId, token, secretSource, linked.Token)
-                .WaitAsync(Timeout, _timeProvider, requestAborted)
+            return await RunWithinAsync(
+                    ct => v3 is null
+                        ? VerifyCoreAsync(tenantId, token, secretSource, ct)
+                        : VerifyV3CoreAsync(v3, action, token, secretSource, ct),
+                    budget,
+                    requestAborted)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (requestAborted.IsCancellationRequested)
         {
             throw;
         }
-        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        catch (OperationCanceledException)
         {
             return CaptchaResult.Unavailable("timeout");
+        }
+    }
+
+    /// <summary>
+    /// The v3 settings of the environment (spec 6.1 of blocks-genesis-net#259), within <paramref name="budget"/>. Not
+    /// cached. A failed read, a timeout or an unusable row is <see cref="CaptchaV3Read.Unusable"/>, never off.
+    /// </summary>
+    public async Task<CaptchaV3Read> ReadV3Async(string tenantId, CaptchaBudget budget, CancellationToken requestAborted)
+    {
+        ArgumentNullException.ThrowIfNull(budget);
+
+        try
+        {
+            var rows = await RunWithinAsync(ct => _store.ReadV3RowsAsync(tenantId, ct), budget, requestAborted).ConfigureAwait(false);
+            return ParseV3(rows);
+        }
+        catch (OperationCanceledException) when (requestAborted.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return CaptchaV3Read.Unusable("timeout");
+        }
+#pragma warning disable CA1031 // A failed read is 503, never a reason to treat v3 as off (C6).
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return CaptchaV3Read.Unusable("v3_read_failed");
+        }
+    }
+
+    // The work gets the budget and the caller's token; WaitAsync ends the wait when either is cancelled, also when the
+    // work itself does not watch its token.
+    private static async Task<T> RunWithinAsync<T>(Func<CancellationToken, Task<T>> work, CaptchaBudget budget, CancellationToken requestAborted)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(budget.Token, requestAborted);
+        return await work(linked.Token).WaitAsync(linked.Token).ConfigureAwait(false);
+    }
+
+    private async Task<CaptchaResult> VerifyV3CoreAsync(CaptchaV3Settings v3, string action, string token, IApiVerificationCaptchaSecret? secretSource, CancellationToken cancellationToken)
+    {
+        var secret = await ReadSecretAsync(v3.SecretId, secretSource, cancellationToken).ConfigureAwait(false);
+        if (secret is null)
+        {
+            return CaptchaResult.Unavailable("no_secret");
+        }
+
+        var (payload, failure) = await CallProviderAsync(RecaptchaAddress, secret, token, cancellationToken).ConfigureAwait(false);
+        return payload is null ? CaptchaResult.Unavailable(failure!) : ReadV3ProviderAnswer(payload, action, v3.Threshold);
+    }
+
+    // Null, an empty value, an exception or no source: null (503 no_secret).
+    private static async Task<string?> ReadSecretAsync(string secretId, IApiVerificationCaptchaSecret? secretSource, CancellationToken cancellationToken)
+    {
+        if (secretSource is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var secret = await secretSource.GetAsync(secretId, cancellationToken).ConfigureAwait(false);
+            return string.IsNullOrEmpty(secret) ? null : secret;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+#pragma warning disable CA1031 // The service's secret source may fail in any way; that is 503.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return null;
         }
     }
 
@@ -138,33 +286,15 @@ internal sealed class ApiVerificationCaptcha
         var secret = configuration.Secret;
         if (configuration.SecretId is { } secretId)
         {
-            if (secretSource is null)
-            {
-                return CaptchaResult.Unavailable("no_secret");
-            }
-
-            try
-            {
-                secret = await secretSource.GetAsync(secretId, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-#pragma warning disable CA1031 // The service's secret source may fail in any way; that is 503.
-            catch (Exception)
-#pragma warning restore CA1031
-            {
-                return CaptchaResult.Unavailable("no_secret");
-            }
-
-            if (string.IsNullOrEmpty(secret))
+            secret = await ReadSecretAsync(secretId, secretSource, cancellationToken).ConfigureAwait(false);
+            if (secret is null)
             {
                 return CaptchaResult.Unavailable("no_secret");
             }
         }
 
-        return await CallProviderAsync(address, secret!, token, cancellationToken).ConfigureAwait(false);
+        var (payload, failure) = await CallProviderAsync(address, secret!, token, cancellationToken).ConfigureAwait(false);
+        return payload is null ? CaptchaResult.Unavailable(failure!) : ReadProviderAnswer(payload);
     }
 
     /// <summary>
@@ -186,7 +316,8 @@ internal sealed class ApiVerificationCaptcha
         return CaptchaConfiguration.FromOlderDocument(older) is { IsEnabled: true } olderEnabled ? olderEnabled : null;
     }
 
-    private async Task<CaptchaResult> CallProviderAsync(Uri address, string secret, string token, CancellationToken cancellationToken)
+    // The answer body of a 2xx status, or else a fixed 503 reason. One try, no redirect.
+    private async Task<(string? Payload, string? Failure)> CallProviderAsync(Uri address, string secret, string token, CancellationToken cancellationToken)
     {
         try
         {
@@ -203,11 +334,10 @@ internal sealed class ApiVerificationCaptcha
             using var response = await HttpService.SendProtocolAsync(client, request, activitySource: null, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
-                return CaptchaResult.Unavailable("provider_status");
+                return (null, "provider_status");
             }
 
-            var payload = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            return ReadProviderAnswer(payload);
+            return (await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false), null);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -217,7 +347,7 @@ internal sealed class ApiVerificationCaptcha
         catch (Exception)
 #pragma warning restore CA1031
         {
-            return CaptchaResult.Unavailable("provider_unreachable");
+            return (null, "provider_unreachable");
         }
     }
 
@@ -231,7 +361,7 @@ internal sealed class ApiVerificationCaptcha
                 !root.TryGetProperty("success", out var success) ||
                 success.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             {
-                return CaptchaResult.Unavailable("provider_answer");
+                return CaptchaResult.Unavailable(UnexpectedProviderAnswer);
             }
 
             if (success.GetBoolean())
@@ -239,19 +369,143 @@ internal sealed class ApiVerificationCaptcha
                 return CaptchaResult.Passed;
             }
 
-            // A wrong secret is the configuration's fault: a new captcha would not help the user.
-            if (root.TryGetProperty("error-codes", out var codes) && codes.ValueKind == JsonValueKind.Array &&
-                codes.EnumerateArray().Any(c => c.ValueKind == JsonValueKind.String &&
-                                                c.GetString() is "missing-input-secret" or "invalid-input-secret"))
-            {
-                return CaptchaResult.Unavailable("provider_secret_rejected");
-            }
-
-            return CaptchaResult.Invalid;
+            return HasSecretError(root) ? CaptchaResult.Unavailable("provider_secret_rejected") : CaptchaResult.Invalid;
         }
         catch (JsonException)
         {
-            return CaptchaResult.Unavailable("provider_answer");
+            return CaptchaResult.Unavailable(UnexpectedProviderAnswer);
+        }
+    }
+
+    /// <summary>
+    /// Google's answer to a v3 token (spec 6.4 of blocks-genesis-net#259); the first matching row decides. The action is
+    /// compared without regard to letter case and before the score, so <c>low_score</c> always means the threshold decided.
+    /// </summary>
+    internal static CaptchaResult ReadV3ProviderAnswer(string payload, string action, double threshold)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(payload);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("success", out var success) ||
+                success.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                return CaptchaResult.Unavailable(UnexpectedProviderAnswer);
+            }
+
+            double? score = root.TryGetProperty("score", out var rawScore) && rawScore.ValueKind == JsonValueKind.Number &&
+                            rawScore.TryGetDouble(out var parsed) && double.IsFinite(parsed)
+                ? parsed
+                : null;
+
+            if (!success.GetBoolean())
+            {
+                return HasSecretError(root) ? CaptchaResult.Unavailable("provider_secret_rejected") : CaptchaResult.Rejected("provider_rejected", score);
+            }
+
+            if (score is not { } value)
+            {
+                return CaptchaResult.Rejected("no_score", null);
+            }
+
+            if (!root.TryGetProperty("action", out var rawAction) || rawAction.ValueKind != JsonValueKind.String ||
+                !string.Equals(rawAction.GetString(), action, StringComparison.OrdinalIgnoreCase))
+            {
+                return CaptchaResult.Rejected("wrong_action", value);
+            }
+
+            return value < threshold ? CaptchaResult.Rejected("low_score", value) : CaptchaResult.PassedWith(value);
+        }
+        catch (JsonException)
+        {
+            return CaptchaResult.Unavailable(UnexpectedProviderAnswer);
+        }
+    }
+
+    // A wrong secret is the configuration's fault: a new captcha would not help the user.
+    private static bool HasSecretError(JsonElement root) =>
+        root.TryGetProperty("error-codes", out var codes) && codes.ValueKind == JsonValueKind.Array &&
+        codes.EnumerateArray().Any(c => c.ValueKind == JsonValueKind.String && c.GetString() is "missing-input-secret" or "invalid-input-secret");
+
+    /// <summary>
+    /// The v3 settings from the <c>captcha-v3</c> rows (spec 6.1 of blocks-genesis-net#259). Only the first row by item
+    /// ID (ordinal) counts. A field of the wrong type is damaged also when v3 is off; no default is filled in.
+    /// </summary>
+    internal static CaptchaV3Read ParseV3(IEnumerable<KeyValueEntry> rows)
+    {
+        var first = rows.OrderBy(r => r.ItemId, StringComparer.Ordinal).FirstOrDefault();
+        if (first is null)
+        {
+            return CaptchaV3Read.Off;
+        }
+
+        if (first.Value is not BsonDocument value ||
+            !CaptchaConfiguration.TryBool(value, "IsEnable", out var isEnabled) ||
+            !CaptchaConfiguration.TryString(value, "CaptchaKey", out var siteKey) ||
+            !CaptchaConfiguration.TryString(value, "SecretId", out var secretId) ||
+            !TryNumber(value, "Threshold", out var threshold))
+        {
+            return CaptchaV3Read.Unusable("v3_damaged");
+        }
+
+        if (!isEnabled)
+        {
+            return CaptchaV3Read.Off;
+        }
+
+        if (string.IsNullOrWhiteSpace(siteKey) || string.IsNullOrWhiteSpace(secretId) ||
+            threshold is not { } limit || !double.IsFinite(limit) || limit < 0.0 || limit > 1.0)
+        {
+            return CaptchaV3Read.Unusable("v3_incomplete");
+        }
+
+        return CaptchaV3Read.On(new CaptchaV3Settings(siteKey, secretId, limit));
+    }
+
+    // Missing or null: null. Any BSON number type: its value (a decimal128 that no double can hold: not finite).
+    // Another type: the row is damaged.
+    private static bool TryNumber(BsonDocument row, string name, out double? value)
+    {
+        value = null;
+        if (!row.TryGetValue(name, out var raw) || raw.IsBsonNull)
+        {
+            return true;
+        }
+
+        switch (raw.BsonType)
+        {
+            case BsonType.Int32:
+                value = raw.AsInt32;
+                return true;
+            case BsonType.Int64:
+                value = raw.AsInt64;
+                return true;
+            case BsonType.Double:
+                value = raw.AsDouble;
+                return true;
+            case BsonType.Decimal128:
+                value = ToDouble(raw.AsDecimal128);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static double ToDouble(Decimal128 number)
+    {
+        if (Decimal128.IsNaN(number) || Decimal128.IsInfinity(number))
+        {
+            return double.NaN;
+        }
+
+        try
+        {
+            return Decimal128.ToDouble(number);
+        }
+        catch (OverflowException)
+        {
+            return double.NaN;
         }
     }
 
@@ -306,7 +560,7 @@ internal sealed class ApiVerificationCaptcha
         }
 
         // Missing or null: false. Another type: the row cannot be parsed.
-        private static bool TryBool(BsonDocument row, string name, out bool value)
+        internal static bool TryBool(BsonDocument row, string name, out bool value)
         {
             value = false;
             if (!row.TryGetValue(name, out var raw) || raw.IsBsonNull)
@@ -324,7 +578,7 @@ internal sealed class ApiVerificationCaptcha
         }
 
         // Missing or null: null. Another type: the row cannot be parsed.
-        private static bool TryString(BsonDocument row, string name, out string? value)
+        internal static bool TryString(BsonDocument row, string name, out string? value)
         {
             value = null;
             if (!row.TryGetValue(name, out var raw) || raw.IsBsonNull)

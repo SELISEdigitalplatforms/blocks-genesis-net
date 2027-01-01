@@ -47,4 +47,22 @@ public class ApiVerificationRule
 #pragma warning disable CA1308 // The stored key format is lower case (spec 6.2); it is compared ordinally, never shown.
         (apiName ?? string.Empty).Trim().ToLowerInvariant();
 #pragma warning restore CA1308
+
+    /// <summary>
+    /// The reCAPTCHA v3 action of an API name: <see cref="KeyOf"/>, with every character other than <c>a</c> to <c>z</c> and
+    /// <c>0</c> to <c>9</c> replaced by <c>_</c>. Nothing is shortened or merged; Google's action is compared with it
+    /// without regard to letter case.
+    /// </summary>
+    public static string CaptchaActionOf(string? apiName)
+    {
+        var key = KeyOf(apiName);
+        return string.Create(key.Length, key, static (span, source) =>
+        {
+            for (var i = 0; i < source.Length; i++)
+            {
+                var c = source[i];
+                span[i] = c is (>= 'a' and <= 'z') or (>= '0' and <= '9') ? c : '_';
+            }
+        });
+    }
 }

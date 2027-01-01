@@ -63,10 +63,27 @@ public class HttpServiceProtocolTests
         }
     }
 
-    private sealed class Collector : BaseProcessor<Activity>
+    private sealed class Collector(string? urlPrefix = null) : BaseProcessor<Activity>
     {
-        public readonly List<Activity> Spans = new();
-        public override void OnEnd(Activity activity) => Spans.Add(activity);
+        private readonly List<Activity> _spans = new();
+
+        public List<Activity> Spans
+        {
+            get { lock (_spans) { return _spans.ToList(); } }
+        }
+
+        // With a prefix, only this test's own requests count: other test classes that run in parallel (the captcha check)
+        // also send through the shared default protocol source.
+        public override void OnEnd(Activity activity)
+        {
+            if (urlPrefix is not null &&
+                !(activity.GetTagItem("url.full") is string url && url.StartsWith(urlPrefix, StringComparison.Ordinal)))
+            {
+                return;
+            }
+
+            lock (_spans) { _spans.Add(activity); }
+        }
     }
 
     [Theory]
@@ -102,7 +119,7 @@ public class HttpServiceProtocolTests
     [Fact]
     public async Task DefaultSourceReachesSdkProcessorAndStartsRootTrace()
     {
-        var collector = new Collector();
+        var collector = new Collector("https://iam.test/");
         using var provider = Sdk.CreateTracerProviderBuilder()
             .SetSampler(new AlwaysOnSampler()).AddSource(HttpService.ProtocolActivitySourceName).AddProcessor(collector).Build();
         using var handler = new Handler();
