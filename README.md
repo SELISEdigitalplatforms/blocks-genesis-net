@@ -559,19 +559,34 @@ The body is read only when a rule applies, no exemption holds and a needed heade
 1. No route name → next.
 2. Rules not available (no copy, or no tenant known) → `verification_unavailable`.
 3. No rule for this name and service → next.
-4. Public endpoint (`[AllowAnonymous]` or no authorization metadata): the captcha for every caller (rows 9 and 10); no token is looked at. A rule that also requires MFA → `verification_unavailable`.
+4. Public endpoint (`[AllowAnonymous]` or no authorization metadata): the captcha for every caller (rows 8, 10 and 11); no token is looked at. A rule that also requires MFA → `verification_unavailable`.
 5. Root impersonation token (signed `impersonated` is `true` and `original_tenant_id` names a root tenant) → next, without a check.
 6. No signed `user_id` → next with `AllowUserless`, otherwise `user_required`.
 7. Background mark (signed `blocks_background` is `true`) → next with `AllowBackground`, otherwise `background_not_allowed`, also when values were sent.
-8. MFA required and a needed value missing → the MFA status: no usable method `mfa_setup_required`, otherwise `verification_required`.
-9. Only the captcha required and missing → `verification_required`.
-10. Captcha required → verified; failure `captcha_invalid`, and MFA is not contacted.
-11. MFA required → verified; `mfa_invalid`, `mfa_setup_required` or `mfa_locked`.
-12. Everything passed → next.
+8. Captcha required → the reCAPTCHA v3 settings are read (once per call, also for the refusal); settings that cannot be used → `verification_unavailable`, with or without a token. An MFA-only rule, an API without a rule and every exempt call read nothing.
+9. MFA required and a needed value missing → the MFA status: no usable method `mfa_setup_required`, otherwise `verification_required`.
+10. Only the captcha required and missing → `verification_required`.
+11. Captcha required → verified (with v3 only when it is on); failure `captcha_invalid`, and MFA is not contacted.
+12. MFA required → verified; `mfa_invalid`, `mfa_setup_required` or `mfa_locked`.
+13. Everything passed → next.
 
 Rows 5 to 7 read the signed claims only, exactly (case included); a header, cookie, query or body value never exempts a call. A token of an outside identity provider is never exempt through rows 5 or 7, and `blocks_background` is removed from every accepted outside token. Every earlier refusal (permission, rate limit, root tenant guard, member access) comes first and uses nothing up.
 
 **Captcha.** The first enabled `captcha` row of the environment's key-value store by item ID, or else the older `Secrets` document (`SecretKey` = `captcha`, `KeyValuePairs` `isEnable`, `provider`, `captchaKey`, `captchaSecret`) when it is enabled; the two are never mixed, and a failed read is `503`. Complete means provider `recaptcha` or `hcaptcha`, a site key and a secret (`SecretId`, asked from `IApiVerificationCaptchaSecret`, or `captchaSecret`). The token is posted as the form fields `secret` and `response` to `https://www.google.com/recaptcha/api/siteverify` or `https://api.hcaptcha.com/siteverify`. `success: true` passes, `success: false` is `captcha_invalid`, except that `missing-input-secret` or `invalid-input-secret` is `503`; any other answer, a connection error or more than 5 seconds in total is `503`. The provider makes sure a token works once. Neither the configuration nor the secret is cached.
+
+**reCAPTCHA v3.** An environment switches v3 on with the `captcha-v3` row (`ApiVerificationConstants.CaptchaV3ConfigurationKey`) of its `KeyValueStores` collection, written by blocks-os. The fields are in the row's `Value`: `IsEnable` (bool; missing is off), `CaptchaKey` (site key), `SecretId` (asked from `IApiVerificationCaptchaSecret`) and `Threshold` (0.0 to 1.0, both included; int32, int64, double or decimal128). `null` and white space count as missing; unknown fields are ignored; only the first row by item ID (ordinal) counts; no default is filled in. The settings are not cached: a change applies from the next call.
+
+| Settings | Result |
+|---|---|
+| No row, or `IsEnable` false or missing | v3 off: the captcha is checked exactly as before |
+| `IsEnable` true, and site key, secret ID or threshold missing, or the threshold outside 0.0 to 1.0 or not finite | `503` (reason `v3_incomplete`) |
+| `Value` missing, `null` or not a document, or a field of the wrong type (also when `IsEnable` is false) | `503` (`v3_damaged`) |
+| The read fails | `503` (`v3_read_failed`) |
+| Complete and on | v3 only; today's `captcha` configuration is not read |
+
+There is **no fallback** to v2 or hCaptcha: a low score, unusable settings, a missing secret, an error or a timeout never lead to today's configuration. The v3 token comes in the same header or body field; it is posted with the secret to `https://www.google.com/recaptcha/api/siteverify`, once. The action of an API is `ApiVerificationRule.CaptchaActionOf(apiName)`: `KeyOf(apiName)` with every character other than `a` to `z` and `0` to `9` replaced by `_` (`os.secret.get-value` → `os_secret_get_value`). The check **passes** when Google answers `success: true`, the API's action (letter case ignored) and a `score` at or above the threshold. `success: false` (`provider_rejected`), no numeric score (`no_score`), another or no action (`wrong_action`) and a lower score (`low_score`) are `captcha_invalid`; a secret error, another status, an answer that is not a JSON object with a boolean `success`, or more than 5 seconds for settings, secret and Google together are `503`. With v3 off, the settings read counts into the 5 seconds of today's check.
+
+**Before saving v3 settings in an environment, every service there that uses the check must run this version** (today blocks-iam and blocks-os); an older version still expects a v2 token. A failed settings read answers `503` also where v3 was never used; before, a call without a token got `403` there.
 
 **Refusals** (`Content-Type: application/json`, `Errors` first; apps decide on `Code`):
 
@@ -585,16 +600,23 @@ Rows 5 to 7 read the signed claims only, exactly (case included); a header, cook
 | `user_required`, `background_not_allowed` | 403 | left out |
 | `verification_unavailable` | 503, `Message` `Service_Unavailable: Verification_Unavailable` | as above; left out when the rules could not be read |
 
-When the caller has disconnected nothing is written. The header names, body fields, codes and messages are constants in `ApiVerificationConstants`.
+With v3 on, every 403 whose `RequiredChecks` contains `captcha` has three more fields, after `RequiredChecks`: `CaptchaVersion` (`v3`), `CaptchaSiteKey` (the stored site key) and `CaptchaAction` (the action of the called API). A `503`, `user_required`, `background_not_allowed` and the refusals of an MFA-only rule have none of them, and no refusal carries the score, threshold, reason or secret ID. With v3 off every body is as before.
+
+```json
+{"Errors":{"Message":"Forbidden: Verification_Required","Code":"verification_required","RequiredChecks":"captcha","CaptchaVersion":"v3","CaptchaSiteKey":"example-site-key","CaptchaAction":"os_secret_get_value"},"IsSuccess":false}
+```
+
+When the caller has disconnected nothing is written. The header names, body fields, codes, messages and v3 field names are constants in `ApiVerificationConstants`.
 
 **Log lines** (never one of the three values, the captcha secret, the access token or a body; exceptions by type only). The three headers and body field names are also `[REDACTED]` in the request trace.
 
 | Event id | Level | When |
 |---|---|---|
 | `8401` | Information | a 403: API name, code, tenant id, user id |
-| `8402` | Warning | a 503: API name, tenant id, part (`rules`, `captcha` or `mfa`) and a fixed reason such as `no_configuration`, `no_secret`, `timeout` |
+| `8402` | Warning | a 503: API name, tenant id, part (`rules`, `captcha` or `mfa`) and a fixed reason such as `no_configuration`, `no_secret`, `timeout`, `v3_incomplete`, `v3_damaged`, `v3_read_failed` |
 | `8403` | Warning | the rules could not be read: tenant id, exception type, whether an older copy is used |
 | `8404` | Information | startup: the service name the rules are read for |
+| `8405` | Information | a completed v3 check: API name, tenant id, result (`passed` or `rejected`), reason (`passed`, `provider_rejected`, `no_score`, `wrong_action`, `low_score`) and Google's score (numeric, empty when the answer had none). A 403 still writes `8401`; a `503` writes only `8402`; a missing or too long token writes no `8405` |
 
 ## Repository layout
 

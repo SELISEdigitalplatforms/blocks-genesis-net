@@ -100,6 +100,20 @@ public class OsEntitiesTests
     public void ApiVerificationRule_KeyOf_TrimmedLowerInvariant(string? name, string expected) =>
         Assert.Equal(expected, Blocks.Genesis.Entities.Os.ApiVerificationRule.KeyOf(name));
 
+    // blocks-genesis-net#259 spec 6.3 (H6): KeyOf, then every char other than a-z and 0-9 becomes "_"; nothing is shortened or merged.
+    // The stored fields stay as they are: ApiVerificationRule_StoredFieldNames_UnknownIgnored_AbsentFalse and the golden bytes above.
+    [Theory]
+    [InlineData("os.secret.get-value", "os_secret_get_value")]
+    [InlineData(" OS.Secret.Get-Value ", "os_secret_get_value")]
+    [InlineData("a--b.\u00FC1", "a__b__1")]
+    [InlineData("os/secret_get 2", "os_secret_get_2")]
+    [InlineData("\u212A9", "k9")]
+    [InlineData("", "")]
+    [InlineData("   ", "")]
+    [InlineData(null, "")]
+    public void ApiVerificationRule_CaptchaActionOf(string? name, string expected) =>
+        Assert.Equal(expected, Blocks.Genesis.Entities.Os.ApiVerificationRule.CaptchaActionOf(name));
+
 #pragma warning restore CA1707, CA2007
 
     [Fact]

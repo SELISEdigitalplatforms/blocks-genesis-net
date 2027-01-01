@@ -23,12 +23,15 @@ namespace Blocks.Genesis;
 ///   <item>root impersonation token: next;</item>
 ///   <item>no signed <c>user_id</c>: next with <c>AllowUserless</c>, otherwise <c>user_required</c>;</item>
 ///   <item>background mark: next with <c>AllowBackground</c>, otherwise <c>background_not_allowed</c>;</item>
+///   <item>captcha required: the reCAPTCHA v3 settings are read once; settings that cannot be used: 503;</item>
 ///   <item>MFA required and a needed value missing: the MFA status decides <c>mfa_setup_required</c> or
 ///   <c>verification_required</c>;</item>
 ///   <item>only the captcha required and missing: <c>verification_required</c>;</item>
 ///   <item>captcha verified (failure: <c>captcha_invalid</c>, MFA is not contacted), then MFA verified, then next.</item>
 /// </list>
 /// Rows 5 to 7 read the signed claims directly; a token of an outside identity provider is never exempt through them.
+/// With v3 on, the captcha is verified with v3 only, and every 403 that lists the captcha carries the v3 version, site
+/// key and action (blocks-genesis-net#259, spec 6.5 and 6.6).
 /// </remarks>
 internal sealed class ApiVerificationMiddleware
 {
@@ -156,6 +159,21 @@ internal sealed class ApiVerificationMiddleware
         var context = call.Context;
         var values = await ApiVerificationValues.ReadAsync(context.Request, rule.RequireCaptcha, rule.RequireMfa, context.RequestAborted).ConfigureAwait(false);
 
+        // One budget for the v3 read and the captcha check; an MFA-only rule reads no v3 settings.
+        using var budget = rule.RequireCaptcha ? _captcha.StartBudget() : null;
+        if (budget is not null)
+        {
+            // Before the values are looked at: without usable settings the app could not know which token to get.
+            var v3 = await _captcha.ReadV3Async(call.TenantId, budget, context.RequestAborted).ConfigureAwait(false);
+            if (v3.Failure is { } reason)
+            {
+                await Unavailable(context, call.ApiName, call.TenantId, ApiVerificationLog.CaptchaPart, reason, call.Checks).ConfigureAwait(false);
+                return;
+            }
+
+            call = call with { V3 = v3.Settings };
+        }
+
         var captchaMissing = rule.RequireCaptcha && values.CaptchaToken is null;
         var mfaMissing = rule.RequireMfa && (values.MfaId is null || values.MfaCode is null);
         if (captchaMissing || mfaMissing)
@@ -164,10 +182,13 @@ internal sealed class ApiVerificationMiddleware
             return;
         }
 
-        if (rule.RequireCaptcha && !await VerifyCaptchaAsync(call, values.CaptchaToken!, userId).ConfigureAwait(false))
+        if (budget is not null && !await VerifyCaptchaAsync(call, values.CaptchaToken!, userId, budget).ConfigureAwait(false))
         {
             return;
         }
+
+        // The budget's timer is not kept running through MFA and the API.
+        budget?.Dispose();
 
         if (rule.RequireMfa && !await VerifyMfaAsync(call, values.MfaId!, values.MfaCode!, userId).ConfigureAwait(false))
         {
@@ -203,7 +224,7 @@ internal sealed class ApiVerificationMiddleware
     }
 
     // True when the captcha passed; otherwise the response is already written.
-    private async Task<bool> VerifyCaptchaAsync(Call call, string token, string userId)
+    private async Task<bool> VerifyCaptchaAsync(Call call, string token, string userId, CaptchaBudget budget)
     {
         if (token.Length > ApiVerificationConstants.MaxCaptchaTokenLength)
         {
@@ -213,7 +234,13 @@ internal sealed class ApiVerificationMiddleware
 
         var context = call.Context;
         var secretSource = Resolve<IApiVerificationCaptchaSecret>(context);
-        var captcha = await _captcha.VerifyAsync(call.TenantId, token, secretSource, context.RequestAborted).ConfigureAwait(false);
+        var captcha = await _captcha.VerifyAsync(call.TenantId, token, call.V3, call.Action, secretSource, budget, context.RequestAborted).ConfigureAwait(false);
+        if (call.V3 is not null && captcha.Outcome != CaptchaOutcome.Unavailable)
+        {
+            ApiVerificationLog.CaptchaV3Checked(_logger, call.ApiName, call.TenantId,
+                captcha.Outcome == CaptchaOutcome.Passed ? "passed" : "rejected", captcha.Reason, captcha.Score);
+        }
+
         switch (captcha.Outcome)
         {
             case CaptchaOutcome.Invalid:
@@ -356,7 +383,7 @@ internal sealed class ApiVerificationMiddleware
     {
         ApiVerificationLog.Refused(_logger, call.ApiName, code, call.TenantId, string.IsNullOrWhiteSpace(userId) ? NoValue : userId);
         return Write(call.Context, StatusCodes.Status403Forbidden, ApiVerificationConstants.ForbiddenMessage, code,
-            withRequiredChecks ? call.Checks : null);
+            withRequiredChecks ? call.Checks : null, withRequiredChecks ? call : null);
     }
 
     private Task Unavailable(HttpContext context, string apiName, string tenantId, string part, string reason, string? requiredChecks)
@@ -366,8 +393,9 @@ internal sealed class ApiVerificationMiddleware
             ApiVerificationConstants.VerificationUnavailable, requiredChecks);
     }
 
-    // The body shape of TenantContextHelper.RejectRequest, with the code and the required checks added.
-    private static Task Write(HttpContext context, int status, string message, string code, string? requiredChecks)
+    // The body shape of TenantContextHelper.RejectRequest, with the code and the required checks added. A 403 with the
+    // required checks of a call whose v3 settings are on also gets the v3 fields; v3 is read only for captcha rules.
+    private static Task Write(HttpContext context, int status, string message, string code, string? requiredChecks, Call? v3Call = null)
     {
         // A caller who has left gets nothing; the exception handler ends the request.
         context.RequestAborted.ThrowIfCancellationRequested();
@@ -382,10 +410,24 @@ internal sealed class ApiVerificationMiddleware
             errors[ApiVerificationConstants.RequiredChecksField] = requiredChecks;
         }
 
+        if (v3Call?.V3 is { } v3)
+        {
+            errors[ApiVerificationConstants.CaptchaVersionField] = ApiVerificationConstants.CaptchaVersionV3;
+            errors[ApiVerificationConstants.CaptchaSiteKeyField] = v3.SiteKey;
+            errors[ApiVerificationConstants.CaptchaActionField] = v3Call.Action;
+        }
+
         context.Response.StatusCode = status;
         context.Response.ContentType = "application/json";
         return context.Response.WriteAsync(JsonSerializer.Serialize(new BaseResponse { IsSuccess = false, Errors = errors }), context.RequestAborted);
     }
 
-    private sealed record Call(HttpContext Context, string ApiName, string TenantId, string Checks);
+    private sealed record Call(HttpContext Context, string ApiName, string TenantId, string Checks)
+    {
+        /// <summary>The v3 settings when v3 is on; read only for a rule that requires the captcha.</summary>
+        public CaptchaV3Settings? V3 { get; init; }
+
+        /// <summary>The v3 action of the called API.</summary>
+        public string Action => ApiVerificationRule.CaptchaActionOf(ApiName);
+    }
 }

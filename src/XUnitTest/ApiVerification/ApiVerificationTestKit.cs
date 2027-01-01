@@ -92,6 +92,69 @@ internal sealed class FakeCaptchaStore : IApiVerificationCaptchaStore
 
     public int OlderReads { get; private set; }
 
+    /// <summary>The <c>captcha-v3</c> rows of the environment (none by default, so v3 is off).</summary>
+    public List<KeyValueEntry> V3Rows { get; } = [];
+
+    public Exception? V3Failure { get; set; }
+
+    public Task? V3Gate { get; set; }
+
+    public int V3Reads => Volatile.Read(ref _v3Reads);
+
+    public List<string> V3Tenants { get; } = [];
+
+    private int _v3Reads;
+
+    public async Task<IReadOnlyList<KeyValueEntry>> ReadV3RowsAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _v3Reads);
+        lock (V3Tenants)
+        {
+            V3Tenants.Add(tenantId);
+        }
+
+        if (V3Gate is { } gate)
+        {
+            await gate.WaitAsync(cancellationToken);
+        }
+
+        if (V3Failure is { } failure)
+        {
+            throw failure;
+        }
+
+        return V3Rows.ToList();
+    }
+
+    public FakeCaptchaStore AddV3Row(string itemId, BsonValue value)
+    {
+        V3Rows.Add(new KeyValueEntry { ItemId = itemId, Key = "captcha-v3", Value = value });
+        return this;
+    }
+
+    /// <summary>A v3 settings value; a null argument leaves the field out.</summary>
+    public static BsonDocument V3Row(bool? enabled = true, string? siteKey = "example-site-key", string? secretId = "v3-secret-id", BsonValue? threshold = null)
+    {
+        var row = new BsonDocument();
+        if (enabled is { } isEnabled)
+        {
+            row.Add("IsEnable", isEnabled);
+        }
+
+        if (siteKey is not null)
+        {
+            row.Add("CaptchaKey", siteKey);
+        }
+
+        if (secretId is not null)
+        {
+            row.Add("SecretId", secretId);
+        }
+
+        row.Add("Threshold", threshold ?? new BsonDouble(0.5));
+        return row;
+    }
+
     public async Task<IReadOnlyList<KeyValueItem<BsonDocument>>> ReadRowsAsync(CancellationToken cancellationToken)
     {
         RowReads++;
@@ -253,6 +316,10 @@ internal static class ApiVerificationKit
     public const string CaptchaSecret = "captcha-secret-value-9f1";
     public const string MfaId = "c1";
     public const string MfaCode = "012345";
+
+    /// <summary>A reCAPTCHA v3 answer body.</summary>
+    public static string V3Answer(double score, string action) =>
+        "{\"success\":true,\"score\":" + score.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",\"action\":\"" + action + "\"}";
 
     /// <summary>A recaptcha answer: success for <see cref="GoodCaptcha"/>, otherwise failure.</summary>
     public static async Task<HttpResponseMessage> ProviderAnswer(HttpRequestMessage request, CancellationToken cancellationToken)
