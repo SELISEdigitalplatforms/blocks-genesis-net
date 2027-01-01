@@ -115,6 +115,7 @@ internal sealed class ApiVerificationCaptcha
     internal static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
     internal static readonly Uri RecaptchaAddress = new("https://www.google.com/recaptcha/api/siteverify");
     internal static readonly Uri HcaptchaAddress = new("https://api.hcaptcha.com/siteverify");
+    private const string UnexpectedProviderAnswer = "provider_answer";
 
     private readonly IApiVerificationCaptchaStore _store;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -142,35 +143,6 @@ internal sealed class ApiVerificationCaptcha
     {
         using var budget = StartBudget();
         return await VerifyAsync(tenantId, token, v3: null, action: string.Empty, secretSource, budget, requestAborted).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// The v3 settings of the environment (spec 6.1 of blocks-genesis-net#259), within <paramref name="budget"/>. Not
-    /// cached. A failed read, a timeout or an unusable row is <see cref="CaptchaV3Read.Unusable"/>, never off.
-    /// </summary>
-    public async Task<CaptchaV3Read> ReadV3Async(string tenantId, CaptchaBudget budget, CancellationToken requestAborted)
-    {
-        ArgumentNullException.ThrowIfNull(budget);
-
-        try
-        {
-            var rows = await RunWithinAsync(ct => _store.ReadV3RowsAsync(tenantId, ct), budget, requestAborted).ConfigureAwait(false);
-            return ParseV3(rows);
-        }
-        catch (OperationCanceledException) when (requestAborted.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (OperationCanceledException)
-        {
-            return CaptchaV3Read.Unusable("timeout");
-        }
-#pragma warning disable CA1031 // A failed read is 503, never a reason to treat v3 as off (C6).
-        catch (Exception)
-#pragma warning restore CA1031
-        {
-            return CaptchaV3Read.Unusable("v3_read_failed");
-        }
     }
 
     /// <summary>
@@ -206,6 +178,35 @@ internal sealed class ApiVerificationCaptcha
         catch (OperationCanceledException)
         {
             return CaptchaResult.Unavailable("timeout");
+        }
+    }
+
+    /// <summary>
+    /// The v3 settings of the environment (spec 6.1 of blocks-genesis-net#259), within <paramref name="budget"/>. Not
+    /// cached. A failed read, a timeout or an unusable row is <see cref="CaptchaV3Read.Unusable"/>, never off.
+    /// </summary>
+    public async Task<CaptchaV3Read> ReadV3Async(string tenantId, CaptchaBudget budget, CancellationToken requestAborted)
+    {
+        ArgumentNullException.ThrowIfNull(budget);
+
+        try
+        {
+            var rows = await RunWithinAsync(ct => _store.ReadV3RowsAsync(tenantId, ct), budget, requestAborted).ConfigureAwait(false);
+            return ParseV3(rows);
+        }
+        catch (OperationCanceledException) when (requestAborted.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return CaptchaV3Read.Unusable("timeout");
+        }
+#pragma warning disable CA1031 // A failed read is 503, never a reason to treat v3 as off (C6).
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return CaptchaV3Read.Unusable("v3_read_failed");
         }
     }
 
@@ -360,7 +361,7 @@ internal sealed class ApiVerificationCaptcha
                 !root.TryGetProperty("success", out var success) ||
                 success.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             {
-                return CaptchaResult.Unavailable("provider_answer");
+                return CaptchaResult.Unavailable(UnexpectedProviderAnswer);
             }
 
             if (success.GetBoolean())
@@ -372,7 +373,7 @@ internal sealed class ApiVerificationCaptcha
         }
         catch (JsonException)
         {
-            return CaptchaResult.Unavailable("provider_answer");
+            return CaptchaResult.Unavailable(UnexpectedProviderAnswer);
         }
     }
 
@@ -390,7 +391,7 @@ internal sealed class ApiVerificationCaptcha
                 !root.TryGetProperty("success", out var success) ||
                 success.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             {
-                return CaptchaResult.Unavailable("provider_answer");
+                return CaptchaResult.Unavailable(UnexpectedProviderAnswer);
             }
 
             double? score = root.TryGetProperty("score", out var rawScore) && rawScore.ValueKind == JsonValueKind.Number &&
@@ -418,7 +419,7 @@ internal sealed class ApiVerificationCaptcha
         }
         catch (JsonException)
         {
-            return CaptchaResult.Unavailable("provider_answer");
+            return CaptchaResult.Unavailable(UnexpectedProviderAnswer);
         }
     }
 
